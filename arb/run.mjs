@@ -31,6 +31,8 @@ const wanted = args.find((a) => !a.startsWith("--")) ?? process.env.CHAIN;
 let chain = wanted?.endsWith(".json") ? JSON.parse(readFileSync(wanted, "utf8")) : CHAINS[wanted];
 // V4=0: leave Uniswap V4 out (to compare what the bot finds with and without it).
 if (chain && process.env.V4 === "0") chain = { ...chain, v4: undefined };
+// INFINITY=0: leave PancakeSwap Infinity out.
+if (chain && process.env.INFINITY === "0") chain = { ...chain, infinity: undefined };
 if (!chain) {
   console.error(`Usage: node arb/run.mjs <chain | chain.json> [--live]\nChains: ${Object.keys(CHAINS).join(", ")}`);
   process.exit(1);
@@ -119,7 +121,8 @@ bot.onReject = (c, why, result) => {
     record({ ...entry, onOurBlock: then.error ?? "ok" });
   });
 };
-const kindOf = (pool) => (pool.v4 ? (pool.hooked ? "v4hook" : "v4") : pool.v3 ? "v3" : "v2");
+const kindOf = (pool) =>
+  pool.infinity ? (pool.hooked ? "infinityhook" : "infinity") : pool.v4 ? (pool.hooked ? "v4hook" : "v4") : pool.algebra ? "algebra" : pool.v3 ? "v3" : "v2";
 const say = (...parts) => console.log(`[${new Date().toISOString().slice(11, 23)}] ${name}`, ...parts);
 const symbol = (token) => chain.bases[token]?.symbol ?? token.slice(0, 8);
 const record = (entry) => env.ARB_LOG && appendFileSync(env.ARB_LOG, JSON.stringify({ chain: name, ...entry }) + "\n");

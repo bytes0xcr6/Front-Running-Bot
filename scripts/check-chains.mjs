@@ -1,6 +1,7 @@
 // Checks every chain in arb/chains.mjs against the live network: chain id,
 // each base token's symbol and decimals, Multicall3, the log range the node
-// accepts, state overrides (needed for dry runs), the event stream, and that
+// accepts, state overrides (needed for dry runs), PancakeSwap Infinity's
+// contracts where the chain has them, the event stream, and that
 // the places trades would be sent to (sequencers, block builders) are there.
 // Run with: npm run check:chains
 import { decodeFunctionResult, encodeFunctionData, keccak256, parseAbi, toHex } from "viem";
@@ -39,6 +40,12 @@ async function check(name, chain) {
     expect(address(chain.native) in chain.bases, "the native token is not among the bases");
     const code = await rpc("eth_getCode", ["0xcA11bde05977b3631167028862bE2a173976CA11", "latest"]);
     expect(code.length > 10, "no Multicall3");
+    if (chain.infinity) {
+      // PancakeSwap Infinity: the pool manager is there, and the Vault it settles with is the one in the settings.
+      const vault = await rpc("eth_call", [{ to: chain.infinity.manager, data: "0xfbfa77cf" }, "latest"]).catch(() => ""); // vault()
+      expect(vault.slice(-40) === address(chain.infinity.vault).slice(2), "PancakeSwap Infinity: the pool manager does not answer, or names another Vault");
+      expect((await rpc("eth_getCode", [chain.infinity.vault, "latest"])).length > 10, "PancakeSwap Infinity: no Vault at that address");
+    }
     const head = Number(await rpc("eth_blockNumber"));
     await fetchLogs(rpc, ALL_TOPICS, head - chain.logChunk - 5, head - 5, chain.logChunk).catch((e) => expect(false, "log range refused: " + e.message.slice(0, 80)));
     const owner = await rpc("eth_call", [

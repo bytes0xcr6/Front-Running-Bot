@@ -3,12 +3,13 @@ import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import { encodeAbiParameters, pad, toHex } from "viem";
 import { Book, setV3State, usable } from "../arb/book.mjs";
+import { benchTime } from "../arb/bot.mjs";
 import { bestTrade, cyclesThrough, simulate } from "../arb/cycles.mjs";
 import { Engine } from "../arb/engine.mjs";
 import { TOPIC } from "../arb/events.mjs";
 import { encodePath } from "../arb/executor.mjs";
-import { v4Fees, v4PoolId } from "../arb/loader.mjs";
-import { sqrtPriceAtTick, v2ImpliedFee, v2Out, v3Swap } from "../arb/math.mjs";
+import { infinityPoolId, v4Fees, v4PoolId } from "../arb/loader.mjs";
+import { sqrtPriceAtTick, v2ImpliedFee, v2Out, v3ImpliedFee, v3Swap } from "../arb/math.mjs";
 
 const E18 = 10n ** 18n;
 const address = (n) => "0x" + n.toString(16).padStart(40, "0");
@@ -380,5 +381,130 @@ describe("Uniswap V4", () => {
     const there = v3Swap(pool, true, 10n ** 12n).out;
     const back = v3Swap(pool, false, 10n ** 12n).out;
     assert.ok(there > back, `${there} against ${back}`);
+  });
+});
+
+describe("Algebra", () => {
+  const swapEvent = (pool, amount0, amount1, sqrtPrice, liquidity, tick, block) =>
+    log(
+      pool,
+      TOPIC.v3Swap,
+      encodeAbiParameters([{ type: "int256" }, { type: "int256" }, { type: "uint160" }, { type: "uint128" }, { type: "int24" }], [amount0, amount1, sqrtPrice, liquidity, tick]),
+      block,
+      [pad(address(1)), pad(address(2))],
+    );
+
+  test("a swap says what it was charged: what went in, less what it took to move the price", () => {
+    const pool = v3Meta(W, X, 0, 10n ** 24n, 2345n, 60);
+    for (const zeroForOne of [true, false]) {
+      const amountIn = 10n ** 20n;
+      const { sqrtPrice } = v3Swap(pool, zeroForOne, amountIn);
+      const fee = v3ImpliedFee(pool.sqrtPrice, sqrtPrice, pool.liquidity, amountIn, zeroForOne);
+      assert.ok(fee === 2345n || fee === 2344n, `charged 2345, worked out ${fee}`);
+    }
+    // Too small to tell, a price that went the wrong way, or more than any pool charges: no answer.
+    assert.equal(v3ImpliedFee(pool.sqrtPrice, pool.sqrtPrice - 1n, pool.liquidity, 1000n, true), null);
+    assert.equal(v3ImpliedFee(pool.sqrtPrice, pool.sqrtPrice + 10n ** 20n, pool.liquidity, 10n ** 20n, true), null);
+    assert.equal(v3ImpliedFee(pool.sqrtPrice, pool.sqrtPrice - 10n, pool.liquidity, 10n ** 20n, true), null);
+  });
+
+  test("the book learns an Algebra pool's fee from its swaps, one direction at a time", () => {
+    const book = new Book();
+    const at = address(0xa19);
+    const pool = book.add(at, { ...v3Meta(W, X, 0, 10n ** 24n, 500n, 60), algebra: true, grid: 1 });
+    // A swap of token0 charged 0.3%: the pool as it was, and where the swap left it.
+    const charged = { ...pool, fee: 3000n };
+    const first = v3Swap(charged, true, 10n ** 20n);
+    book.apply(swapEvent(at, 10n ** 20n, -first.out, first.sqrtPrice, pool.liquidity, 0, 2));
+    assert.ok(pool.fee >= 2999n && pool.fee <= 3000n, `learned ${pool.fee}`);
+    assert.equal(pool.feeBack, 500n, "the other direction keeps what was known");
+    assert.equal(pool.sqrtPrice, first.sqrtPrice);
+    // A swap of token1 charged 0.1%.
+    const second = v3Swap({ ...pool, fee: 1000n, feeBack: 1000n }, false, 10n ** 20n);
+    book.apply(swapEvent(at, -second.out, 10n ** 20n, second.sqrtPrice, pool.liquidity, 0, 3));
+    assert.ok(pool.feeBack >= 999n && pool.feeBack <= 1000n, `learned ${pool.feeBack}`);
+    assert.ok(pool.fee >= 2999n && pool.fee <= 3000n);
+    // A swap that crossed into other liquidity does not say what it paid on each side: nothing is learned from it.
+    const before = [pool.fee, pool.feeBack];
+    book.apply(swapEvent(at, 10n ** 20n, -(10n ** 19n), pool.sqrtPrice - 10n ** 24n, pool.liquidity * 2n, -5, 4));
+    assert.deepEqual([pool.fee, pool.feeBack], before);
+    // And a pool whose fee is not known yet is not traded until a swap says it.
+    const blank = book.add(address(0xa20), { ...v3Meta(W, X, 0, 10n ** 24n, null, 60), algebra: true, grid: 1 });
+    assert.equal(usable(blank), false);
+    const told = v3Swap({ ...blank, fee: 800n }, true, 10n ** 20n);
+    book.apply(swapEvent(address(0xa20), 10n ** 20n, -told.out, told.sqrtPrice, blank.liquidity, 0, 5));
+    assert.equal(usable(blank), true);
+    assert.ok(blank.fee >= 799n && blank.fee <= 800n);
+  });
+
+  test("an Algebra swap is marked in the route, so the contract reads the pool's state by its other name", () => {
+    const cycle = [
+      { pool: { address: address(0xaa), token0: W, token1: X, v3: true, algebra: true, fee: 500n }, zeroForOne: true },
+      { pool: { address: address(0xbb), token0: W, token1: X, v3: true, fee: 3000n }, zeroForOne: false },
+    ];
+    const path = encodePath(cycle).slice(2);
+    assert.equal(path.length, 88 * 2);
+    assert.equal(path.slice(80, 82), "13", "direction 1, V3 style 2, Algebra 16");
+    assert.equal(path.slice(88 + 80, 88 + 82), "02");
+  });
+});
+
+describe("PancakeSwap Infinity", () => {
+  const NONE = address(0);
+  const MANAGER = "0xa0ffb9c1ce1fe56963b0321b32e7a0302114058b";
+  const USDT = "0x55d398326f99059ff775485246999027b3197955";
+  const REAL_INFINITY_ID = "0xd37aa0f0d66ad670279f6b89325c88bdff17d0265144762fb01f54fca9779944";
+
+  test("a pool's id is the hash of what it is made of, its pool manager included (checked against a real one)", () => {
+    // BSC's pool of BNB and USDT with ticks one apart, as PancakeSwap's pool manager itself names it.
+    const key = { currency0: NONE, currency1: USDT, hooks: NONE, fee: 67n, parameters: pad(toHex(1n << 16n), { size: 32 }) };
+    assert.equal(infinityPoolId(key, MANAGER), REAL_INFINITY_ID);
+    assert.notEqual(infinityPoolId(key, address(0x77)), REAL_INFINITY_ID, "the same pool under another manager is another pool");
+  });
+
+  test("encodes an Infinity swap with what its pool manager and Vault need: 116 bytes", () => {
+    const vault = address(0x238a);
+    const hook = address(0x80);
+    const parameters = pad(toHex((10n << 16n) | 0x40n), { size: 32 });
+    const cycle = [
+      { pool: { address: "0x" + "ab".repeat(32), manager: MANAGER, vault, token0: W, token1: X, v3: true, v4: true, infinity: true, native: true, keyFee: 2500n, spacing: 10, hooks: hook, parameters, fee: 2500n }, zeroForOne: true },
+      { pool: { address: address(0xbb), token0: W, token1: X, v3: false, fee: 3000n }, zeroForOne: false },
+    ];
+    const path = encodePath(cycle).slice(2);
+    assert.equal(path.length, (116 + 44) * 2);
+    // The pool manager, the token going in, the kind (direction 1, V4 style 4, the coin itself 8, Infinity 32), the fee, then Vault, hook and parameters.
+    assert.equal(path.slice(0, 232), MANAGER.slice(2) + W.slice(2) + "2d" + (2500).toString(16).padStart(6, "0") + vault.slice(2) + hook.slice(2) + parameters.slice(2));
+  });
+
+  test("a swap event carries the fee it was charged, and events from anywhere but the pool manager are ignored", () => {
+    const id = "0x" + "ef".repeat(32);
+    const book = new Book({ v4: address(0x44), infinity: MANAGER });
+    const pool = book.add(id, { token0: W, token1: X, v3: true, v4: true, infinity: true, manager: MANAGER, fee: 500n, spacing: 10, block: 1, sqrtPrice: sqrtPriceAtTick(5), tick: 5, liquidity: 10n ** 18n });
+    const swap = (from, amount0, amount1, fee, index) => ({
+      address: from,
+      topics: [TOPIC.infinitySwap, id, pad(address(1))],
+      data: encodeAbiParameters(
+        [{ type: "int128" }, { type: "int128" }, { type: "uint160" }, { type: "uint128" }, { type: "int24" }, { type: "uint24" }, { type: "uint16" }],
+        [amount0, amount1, sqrtPriceAtTick(7), 10n ** 18n, 7, fee, 0],
+      ),
+      logIndex: toHex(index),
+      blockNumber: "0x2",
+    });
+    assert.equal(book.apply(swap(address(0x666), -1000n, 990n, 900, 1)), null);
+    assert.deepEqual([pool.fee, pool.tick], [500n, 5]);
+    book.apply(swap(MANAGER, -1000n, 990n, 625, 2));
+    assert.deepEqual([pool.fee, pool.feeBack, pool.tick], [625n, 500n, 7]);
+  });
+});
+
+describe("pools that keep failing", () => {
+  test("are set aside for longer each time, until a rehearsal through them passes", () => {
+    const MINUTE = 60_000;
+    assert.equal(benchTime({}), 10 * MINUTE);
+    assert.equal(benchTime({ benches: 1 }), 60 * MINUTE);
+    assert.equal(benchTime({ benches: 2 }), 360 * MINUTE);
+    assert.equal(benchTime({ benches: 9 }), 360 * MINUTE, "never longer than six hours");
+    assert.equal(benchTime({ benches: 0 }), 10 * MINUTE, "a rehearsal that passed started the count again");
+    assert.equal(benchTime({ hooked: true }), 360 * MINUTE, "a hook that refuses is not asked again soon");
   });
 });

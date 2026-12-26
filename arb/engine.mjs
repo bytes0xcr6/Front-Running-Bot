@@ -10,7 +10,9 @@ const GAS_V3_HOP = 110_000;
 // a swap there is cheaper (measured: two V4 swaps 174,000 gas, V2 then V4 228,000).
 const GAS_V4_HOP = 70_000;
 const GAS_NATIVE = 15_000; // wrapping or unwrapping the native coin on the way
-const hopGas = (pool) => (pool.v4 ? GAS_V4_HOP + (pool.native ? GAS_NATIVE : 0) : pool.v3 ? GAS_V3_HOP : GAS_V2_HOP);
+const GAS_ALGEBRA = 60_000; // an Algebra pool calls its plugin before and after every swap
+const hopGas = (pool) =>
+  pool.v4 ? GAS_V4_HOP + (pool.native ? GAS_NATIVE : 0) : pool.v3 ? GAS_V3_HOP + (pool.algebra ? GAS_ALGEBRA : 0) : GAS_V2_HOP;
 
 export class Engine {
   /**

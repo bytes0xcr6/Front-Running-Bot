@@ -74,6 +74,24 @@ const amount1Delta = (lo, hi, liquidity, roundUp) =>
   roundUp ? mulDivUp(liquidity, hi - lo, Q96) : (liquidity * (hi - lo)) / Q96;
 
 // Square-root prices of the ticks swaps stop at, remembered: computing one takes ~20 multiplications.
+/**
+ * The fee a V3 style pool charged for one swap, in millionths, from the price it had
+ * before and after and the liquidity it traded with (the swap must not have crossed a
+ * tick). Moving the price from `before` to `after` takes an exact amount of the token
+ * going in: whatever the trader paid on top of that was the fee. Never lower than the
+ * fee really charged, and exact when the swap is large (rounding can add up to three
+ * units to the difference). Null when the swap is too small or does not add up.
+ */
+export function v3ImpliedFee(before, after, liquidity, amountIn, zeroForOne) {
+  if (amountIn < FEE_SAMPLE_MIN || liquidity <= 0n) return null;
+  if (zeroForOne ? after >= before : after <= before) return null;
+  const moved = zeroForOne ? amount0Delta(after, before, liquidity, true) : amount1Delta(before, after, liquidity, true);
+  if (moved <= 0n || moved > amountIn) return null;
+  const fee = ((amountIn - moved) * FEE_UNITS) / amountIn;
+  return fee < MAX_IMPLIED_FEE ? fee : null;
+}
+const MAX_IMPLIED_FEE = 200_000n; // 20%: more than any pool charges, so the swap was not what it seemed
+
 const sqrtPrices = new Map();
 function sqrtPriceAt(tick) {
   let price = sqrtPrices.get(tick);

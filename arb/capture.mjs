@@ -41,7 +41,7 @@ export function loadCapture(path) {
  * for each block and how long deciding took. Returns { book, engine }.
  */
 export function replay(capture, chain, { minNetUsd = 0.02, onBlock } = {}) {
-  const book = new Book({ v4: chain.v4?.manager });
+  const book = new Book({ v4: chain.v4?.manager, infinity: chain.infinity?.manager });
   const engine = new Engine(book, chain, { minNetUsd });
   engine.gasPrice = BigInt(capture.gasPrice);
   for (const [number, logs] of capture.blocks) {

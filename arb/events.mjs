@@ -17,7 +17,13 @@ export const TOPIC = {
   v4Swap: toEventSelector("Swap(bytes32,address,int128,int128,uint160,uint128,int24,uint24)"),
   v4Liquidity: toEventSelector("ModifyLiquidity(bytes32,address,int24,int24,int256,bytes32)"),
   v4Initialize: toEventSelector("Initialize(bytes32,address,address,uint24,int24,address,uint160,int24)"),
+  // PancakeSwap Infinity: the same idea with its own pool manager. Positions are reported
+  // with the very event Uniswap V4 uses; swaps and new pools carry other fields.
+  infinitySwap: toEventSelector("Swap(bytes32,address,int128,int128,uint160,uint128,int24,uint24,uint16)"),
+  infinityInitialize: toEventSelector("Initialize(bytes32,address,address,address,uint24,bytes32,uint160,int24)"),
 };
+// Algebra pools (QuickSwap, Camelot, THENA and many more) report swaps and positions with
+// the very events of Uniswap V3: they need no topics of their own.
 
 export const ALL_TOPICS = Object.values(TOPIC);
 
@@ -33,6 +39,8 @@ const KIND = {
   [TOPIC.v4Swap]: "v4swap",
   [TOPIC.v4Liquidity]: "v4liquidity",
   [TOPIC.v4Initialize]: "v4init",
+  [TOPIC.infinitySwap]: "v4swap",
+  [TOPIC.infinityInitialize]: "infinityinit",
 };
 
 const word = (data, i) => BigInt("0x" + data.slice(2 + i * 64, 66 + i * 64));
@@ -43,8 +51,8 @@ const addressOf = (topic) => "0x" + topic.slice(26);
 
 /**
  * Turns a raw log into a small object, or null if it is not one of ours.
- * Events of Uniswap V4 pools carry `id`, the pool they are about: the log's
- * address is the PoolManager, the same for all of them.
+ * Events of Uniswap V4 and PancakeSwap Infinity pools carry `id`, the pool they
+ * are about: the log's address is the pool manager, the same for all of them.
  */
 export function decode(log) {
   const kind = KIND[log.topics[0]];
@@ -107,6 +115,19 @@ export function decode(log) {
             fee: word(d, 0),
             spacing: Number(BigInt.asIntN(24, word(d, 1))),
             hooks: "0x" + d.slice(2 + 2 * 64 + 24, 2 + 3 * 64),
+          },
+        };
+      case "infinityinit":
+        return {
+          kind: "v4init",
+          id: log.topics[1],
+          key: {
+            infinity: true,
+            currency0: addressOf(log.topics[2]),
+            currency1: addressOf(log.topics[3]),
+            hooks: "0x" + d.slice(2 + 24, 2 + 64),
+            fee: word(d, 1),
+            parameters: "0x" + d.slice(2 + 2 * 64, 2 + 3 * 64),
           },
         };
     }

@@ -29,7 +29,7 @@ const MARKETS = {
   ],
   base: [
     { name: "Aerodrome V2 and Uniswap V3, WETH/USDC", v2: "0xcdac0d6c6c59727a65f871236188350531885c43", v3: "0xd0b53d9277642d899df5c87a3966a349a798f224", v2Fee: 3000n },
-    { name: "Aerodrome V2 and Slipstream, WETH/USDC", v2: "0xcdac0d6c6c59727a65f871236188350531885c43", v3: "0xb2cc224c1c9fee385f8ad6a55b4d94e92359dc59", v2Fee: 3000n },
+    { name: "Aerodrome V2 and Slipstream, WETH/USDC", v2: "0xcdac0d6c6c59727a65f871236188350531885c43", v3: "0xb2cc224c1c9fee385f8ad6a55b4d94e92359dc59", v2Fee: 3000n, feeMoves: true },
   ],
 };
 
@@ -68,6 +68,9 @@ for (const [name, markets] of Object.entries(MARKETS)) {
       await chain.send(0, { to: native, value: 5n * 10n ** 23n });
     };
     after(() => chain?.stop());
+
+    // A pool that sets its fee again in each block (Slipstream) can pay a hair more or less than the rehearsal did.
+    const near = (gained, rehearsed) => gained * 1000n >= rehearsed * 995n && gained * 1000n <= rehearsed * 1005n;
 
     /** A trader sells the wrapped native coin into the V2 pair, 1.5% of what the pair holds. */
     const traderSells = async ({ v2, v2Fee }) => {
@@ -126,12 +129,15 @@ for (const [name, markets] of Object.entries(MARKETS)) {
           if (lender === "V3") {
             // As a bundle sent to a block builder would run it.
             receipt = await chain.send(OPERATOR, { to: executor, data: executeData(trade.cycle, trade.amountIn, 0n) });
-            assert.equal((await balance(base, owner)) - had, trade.profit, "the owner receives exactly the rehearsed profit");
+            const gained = (await balance(base, owner)) - had;
+            if (market.feeMoves) assert.ok(near(gained, trade.profit), `the owner receives the rehearsed profit (${gained} of ${trade.profit})`);
+            else assert.equal(gained, trade.profit, "the owner receives exactly the rehearsed profit");
           } else {
             // As live mode sends it everywhere else: the contract decides when it runs.
             receipt = await chain.send(OPERATOR, { to: executor, data: attemptData(trade.cycle, trade.amountIn, 0n) });
             const gained = (await balance(base, owner)) - had;
-            assert.ok(gained * 1000n >= trade.profit * 999n && gained <= trade.profit + 1000n, `the owner receives the rehearsed profit (${gained} of ${trade.profit})`);
+            const asRehearsed = market.feeMoves ? near(gained, trade.profit) : gained * 1000n >= trade.profit * 999n && gained <= trade.profit + 1000n;
+            assert.ok(asRehearsed, `the owner receives the rehearsed profit (${gained} of ${trade.profit})`);
             // Told not to bother for less than a hundredth of that (in real use: for less than its gas).
             const late = await chain.send(OPERATOR, { to: executor, data: attemptData(trade.cycle, trade.amountIn, trade.profit / 100n) });
             assert.equal((await balance(base, owner)) - had, gained, "a second look finds nothing left and takes nothing");
@@ -270,6 +276,127 @@ for (const [name, markets] of Object.entries(V4_MARKETS)) {
           console.log(`    ${name}, ${market.name}: $${trade.profitUsd.toFixed(2)} in ${settings.bases[base].symbol}, ${order}, ${receipt.gasUsed} gas${extra}`);
         });
       }
+    }
+  });
+}
+
+// ---- Algebra and PancakeSwap Infinity, on the real pools ----
+// In each market a trader sells the chain's coin into the first pool, a real Algebra or
+// Infinity pool, and the bot must find the gap with the other pool and collect it.
+const DEX_MARKETS = {
+  polygon: [
+    { name: "QuickSwap V3 (Algebra, first version) and Uniswap V3, WPOL/USDT", moved: "0x5b41eedcfc8e0ae47493d4945aa1ae4fe05430ff", other: "0x9b08288c3be4f62bbf8d1c20ac9c5e6f9467d8b7" },
+    { name: "QuickSwap V3 (Algebra, first version) and Uniswap V3, WPOL/WETH", moved: "0x479e1b71a702a595e19b6d5932cd5c863ab57ee0", other: "0x86f1d8390222a3691c28938ec7404a1661e618e0" },
+  ],
+  arbitrum: [
+    { name: "Camelot (Algebra, a fee for each direction) and Uniswap V3, WETH/USDC", moved: "0xb1026b8e7276e7ac75410f1fcbbe21796e8f7526", other: "0xc6962004f452be9203591991d15f6b388e09e8d0" },
+  ],
+  bsc: [
+    { name: "PancakeSwap Infinity BNB/USDT and PancakeSwap V3 WBNB/USDT", moved: "0xd37aa0f0d66ad670279f6b89325c88bdff17d0265144762fb01f54fca9779944", other: "0x172fcd41e0913e95784454622d1c3724f546f849" },
+  ],
+  base: [
+    // On Base, Infinity's deepest pool with the coin is ETH/cbBTC (its ETH/USDC pools hold a few thousand dollars).
+    { name: "PancakeSwap Infinity ETH/cbBTC and Uniswap V3 WETH/cbBTC", moved: "0x25424bf60fbb8b43bdf2efee7bb9b89b1ff991f0256f8e1e5206fd23cd6fe2db", other: "0x7aea2e8a3843516afa07293a10ac8e49906dabd1" },
+    // Both pools live inside a house that keeps the accounts, and not the same one: the Vault is opened inside the PoolManager, or the other way round.
+    { name: "PancakeSwap Infinity ETH/cbBTC and Uniswap V4 ETH/cbBTC", moved: "0x25424bf60fbb8b43bdf2efee7bb9b89b1ff991f0256f8e1e5206fd23cd6fe2db", other: "0x2fbe93bf7177596c5d04675bdcef7bacaf98bd954dc26829fcda39f122239459" },
+  ],
+};
+// Where the other token is not a dollar: a pool of the chain's coin against a dollar token, to know what the coin is worth.
+const PRICED_BY = { polygon: "0x9b08288c3be4f62bbf8d1c20ac9c5e6f9467d8b7", base: "0xd0b53d9277642d899df5c87a3966a349a798f224" };
+const DEX_COPY_FROM = { ...COPY_FROM, polygon: "https://polygon-bor-rpc.publicnode.com", arbitrum: "https://arb1.arbitrum.io/rpc" };
+
+for (const [name, markets] of Object.entries(DEX_MARKETS)) {
+  const skip = wanted.includes("all") || wanted.includes(name) ? false : `set FORK=${name} or run npm run test:fork`;
+
+  describe(`Algebra and PancakeSwap Infinity on a copy of ${name}`, { skip }, () => {
+    const settings = CHAINS[name];
+    const native = settings.native;
+    let chain, executor, algebraTrader, infinityTrader;
+    const balance = (token, holder) => chain.read(token, ABI.token, "balanceOf", [holder]);
+
+    const setUp = async () => {
+      if (chain) return;
+      chain = await startChain({ forkUrl: process.env[`FORK_RPC_${name.toUpperCase()}`] ?? DEX_COPY_FROM[name] });
+      executor = await chain.deploy(contracts().executor, [chain.addresses[OWNER], chain.addresses[OPERATOR]]);
+      // The traders: contracts that swap on the pools, with plenty of the chain's coin to sell.
+      await chain.rpc("anvil_setBalance", [chain.addresses[0], "0x" + (10n ** 25n).toString(16)]);
+      algebraTrader = await chain.deploy(contracts().algebraHelper);
+      await chain.send(0, { to: native, value: 4n * 10n ** 24n }); // wraps it
+      await chain.write(0, native, ABI.token, "transfer", [algebraTrader, 4n * 10n ** 24n]);
+      if (settings.infinity) {
+        infinityTrader = await chain.deploy(contracts().infinityHelper, [settings.infinity.vault, settings.infinity.manager]);
+        await chain.rpc("anvil_setBalance", [infinityTrader, "0x" + (10n ** 25n).toString(16)]);
+      }
+    };
+    after(() => chain?.stop());
+
+    for (const market of markets) {
+      test(market.name, async () => {
+        await setUp();
+        const account = { executor, from: chain.addresses[OPERATOR], pretend: false };
+        // What the bot makes of the pool, before anything moves.
+        const scout = new Bot(chain.rpc, settings, account, {});
+        const [pool] = await scout.learn([market.moved]);
+        assert.ok(pool?.algebra || pool?.infinity, "the bot can trade this pool");
+        const nativeIs0 = pool.token0 === native;
+        const quote = nativeIs0 ? pool.token1 : pool.token0;
+        // What the coin is worth: from this pool when it trades the coin against a dollar token, else from one that does.
+        const [priced] = settings.bases[quote]?.stable ? [pool] : await scout.learn([PRICED_BY[name]]);
+        const dollar = priced.token0 === native ? priced.token1 : priced.token0;
+        assert.ok(settings.bases[dollar]?.stable, "priced against a dollar token");
+        const price = (Number(priced.sqrtPrice) / 2 ** 96) ** 2;
+        const nativeUsd = (priced.token0 === native ? price : 1 / price) * 10 ** (18 - settings.bases[dollar].decimals);
+        assert.ok(nativeUsd > 0.01 && nativeUsd < 100_000, `the coin at $${nativeUsd}`);
+
+        // The trader sells enough of the coin to move this pool's price by about 1.5%.
+        const from = Number(await chain.client.getBlockNumber());
+        const amount = nativeIs0 ? (pool.liquidity * 2n ** 96n * 76n) / (pool.sqrtPrice * 10_000n) : (pool.liquidity * pool.sqrtPrice * 76n) / (2n ** 96n * 10_000n);
+        if (pool.infinity) {
+          assert.ok(pool.native, "this market's Infinity pool holds the coin itself");
+          const key = { currency0: NO_HOOK, currency1: quote, hooks: pool.hooks, poolManager: pool.manager, fee: Number(pool.keyFee), parameters: pool.parameters };
+          await chain.write(0, infinityTrader, contracts().infinityHelper.abi, "swap", [key, true, amount]);
+        } else {
+          await chain.write(0, algebraTrader, contracts().algebraHelper.abi, "swap", [market.moved, nativeIs0, amount]);
+        }
+
+        const only = { ...settings, bases: { [native]: settings.bases[native] }, nativeUsdHint: nativeUsd };
+        const bot = new Bot(chain.rpc, only, account, { minNetUsd: 0.01 });
+        bot.engine.gasPrice = BigInt(await chain.rpc("eth_gasPrice"));
+        await bot.learn([market.moved, market.other]);
+        const refusals = [];
+        bot.onReject = (candidate, why) => refusals.push(why);
+        let confirmed = [];
+        const ours = new Set([market.moved, market.other, settings.infinity?.manager, settings.v4?.manager]);
+        for (const logs of await logsByBlock(chain, ALL_TOPICS, from + 1)) {
+          const found = await bot.onLogs(logs.filter((log) => ours.has(log.address.toLowerCase())));
+          if (found.length) confirmed = found;
+        }
+        assert.equal(confirmed.length, 1, `the bot sees the gap between the two pools (refusals: ${refusals.join("; ") || "none"}; ${JSON.stringify(bot.stats)})`);
+        const trade = confirmed[0];
+        assert.ok(trade.netUsd > 0.01, "the trade pays for its gas");
+        const off = Number(trade.profit - trade.predicted) / Number(trade.profit);
+        if (pool.infinity) {
+          assert.equal(trade.profit, trade.predicted, "the bot's own math matches the real pools to the last unit");
+        } else {
+          // An Algebra pool sets its fee again at each swap, from how the price has been moving:
+          // the bot goes by the last fee charged, and the rehearsal on the node has the last word.
+          assert.ok(Math.abs(off) < 0.05, `the bot's forecast (${trade.predicted}) is within 5% of what the node rehearsed (${trade.profit})`);
+        }
+
+        const owner = chain.addresses[OWNER];
+        const had = await balance(native, owner);
+        const receipt = await chain.send(OPERATOR, { to: executor, data: executeData(trade.cycle, trade.amountIn, 0n) });
+        const gained = (await balance(native, owner)) - had;
+        if (pool.infinity) assert.equal(gained, trade.profit, "the owner receives exactly the rehearsed profit");
+        // The Algebra pool works out its fee anew in the block the trade lands in: a hair more or less.
+        else assert.ok(gained * 1000n >= trade.profit * 995n && gained * 1000n <= trade.profit * 1005n, `the owner receives the rehearsed profit, give or take the pool's new fee (${gained} of ${trade.profit})`);
+        assert.equal(await balance(native, executor), 0n, "the contract keeps nothing");
+        assert.equal(await balance(quote, executor), 0n, "the contract keeps nothing");
+        assert.equal(await chain.client.getBalance({ address: executor }), 0n, "the contract keeps no coins");
+        const order = trade.cycle.map(({ pool: p }) => (p.infinity ? "Infinity" : p.v4 ? "V4" : p.algebra ? "Algebra" : p.v3 ? "V3" : "V2")).join(" > ");
+        const forecast = pool.infinity ? "forecast exact" : `forecast off by ${(off * 100).toFixed(3)}%, received ${((Number(gained) / Number(trade.profit)) * 100).toFixed(3)}% of the rehearsed profit`;
+        console.log(`    ${name}, ${market.name}: $${trade.profitUsd.toFixed(2)} in ${settings.bases[native].symbol}, ${order}, ${receipt.gasUsed} gas, ${forecast}`);
+      });
     }
   });
 }

@@ -1,13 +1,14 @@
-// A throwaway local chain (anvil) with real Uniswap V2, V3 and V4 contracts, for tests.
+// A throwaway local chain (anvil) with the real contracts of Uniswap V2, V3 and V4, Algebra
+// (its first version and today's) and PancakeSwap Infinity, for tests.
 import { spawn } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
-import { createPublicClient, createWalletClient, encodeDeployData, http, parseAbi } from "viem";
+import { createPublicClient, createWalletClient, encodeDeployData, getContractAddress, http, numberToHex, parseAbi } from "viem";
 import { TOPIC } from "../../arb/events.mjs";
-import { v4PoolId } from "../../arb/loader.mjs";
+import { infinityPoolId, v4PoolId } from "../../arb/loader.mjs";
 import { privateKeyToAccount } from "viem/accounts";
 import { foundry } from "viem/chains";
-import { build, foundryTool } from "../../scripts/build-contract.mjs";
+import { build, buildInfinity, foundryTool } from "../../scripts/build-contract.mjs";
 
 const require = createRequire(import.meta.url);
 
@@ -37,6 +38,10 @@ export const ABI = {
   v3Factory: artifactOf("@uniswap/v3-core/artifacts/contracts/UniswapV3Factory.sol/UniswapV3Factory.json").abi,
   pool: artifactOf("@uniswap/v3-core/artifacts/contracts/UniswapV3Pool.sol/UniswapV3Pool.json").abi,
   v4Manager: artifactOf("@uniswap/v4-core/out/PoolManager.sol/PoolManager.json").abi,
+  algebraFactory: artifactOf("@cryptoalgebra/integral-core/artifacts/contracts/AlgebraFactory.sol/AlgebraFactory.json").abi,
+  algebraPool: artifactOf("@cryptoalgebra/integral-core/artifacts/contracts/AlgebraPool.sol/AlgebraPool.json").abi,
+  algebraOldFactory: artifactOf("@cryptoalgebra/core/artifacts/contracts/AlgebraFactory.sol/AlgebraFactory.json").abi,
+  algebraOldPool: artifactOf("@cryptoalgebra/core/artifacts/contracts/AlgebraPool.sol/AlgebraPool.json").abi,
 };
 export const NO_HOOK = "0x0000000000000000000000000000000000000000";
 
@@ -67,6 +72,8 @@ async function launch(args, url, patient) {
 export async function startChain({ forkUrl, forkBlock } = {}) {
   const port = nextPort++;
   const args = ["--port", String(port), "--silent", "--block-base-fee-per-gas", "0", "--gas-price", "1000000000"];
+  // Algebra's first version is published unoptimised, larger than a chain allows a contract to be.
+  if (!forkUrl) args.push("--code-size-limit", "70000");
   // Ask the node as fast as it answers, and try again (waiting longer each time) when it says "too many requests".
   if (forkUrl) args.push("--fork-url", forkUrl, "--chain-id", "31337", "--no-rate-limit", "--retries", "8", "--fork-retry-backoff", "400", "--timeout", "20000");
   if (forkBlock) args.push("--fork-block-number", String(forkBlock));
@@ -111,10 +118,11 @@ export async function startChain({ forkUrl, forkBlock } = {}) {
 
   /** Sends a transaction from wallet `from` and waits for it. Throws if it reverts. */
   const send = async (from, request) => receiptOf(await wallets[from].sendTransaction({ gas: 12_000_000n, ...request }), "transaction");
-  const write = async (from, address, abi, functionName, args = []) =>
-    receiptOf(await wallets[from].writeContract({ address, abi, functionName, args, gas: 12_000_000n }), functionName);
+  const write = async (from, address, abi, functionName, args = [], gas = 12_000_000n) =>
+    receiptOf(await wallets[from].writeContract({ address, abi, functionName, args, gas }), functionName);
   const deploy = async ({ abi, bytecode }, args = [], from = 0) => {
-    const receipt = await send(from, { data: encodeDeployData({ abi, bytecode, args }) });
+    // Room for the largest contract of all (Algebra's first pool deployer, published unoptimised).
+    const receipt = await send(from, { data: encodeDeployData({ abi, bytecode, args }), gas: 25_000_000n });
     return receipt.contractAddress.toLowerCase();
   };
   const read = (address, abi, functionName, args = []) => client.readContract({ address, abi, functionName, args });
@@ -138,6 +146,15 @@ let compiled;
 export function contracts() {
   if (!compiled) {
     build();
+    buildInfinity();
+    const packaged = (path) => {
+      const { abi, bytecode } = artifactOf(path);
+      return { abi, bytecode };
+    };
+    const infinity = (name) => {
+      const a = artifactOf(`../../out/infinity/${name}.sol/${name}.json`);
+      return { abi: a.abi, bytecode: a.bytecode.object };
+    };
     const v2 = artifactOf("@uniswap/v2-core/build/UniswapV2Factory.json");
     const v3 = artifactOf("@uniswap/v3-core/artifacts/contracts/UniswapV3Factory.sol/UniswapV3Factory.json");
     const v4 = artifactOf("@uniswap/v4-core/out/PoolManager.sol/PoolManager.json");
@@ -154,6 +171,18 @@ export function contracts() {
       v4Helper: own("V4Helper"),
       wrapped: own("TestToken", "TestWrapped"),
       watchingHook: { abi: ours("V4Helper", "WatchingHook").abi, code: ours("V4Helper", "WatchingHook").deployedBytecode.object },
+      // Algebra as published: today's version (Integral 1.2) and the first one (QuickSwap V3 runs on it).
+      algebraFactory: packaged("@cryptoalgebra/integral-core/artifacts/contracts/AlgebraFactory.sol/AlgebraFactory.json"),
+      algebraDeployer: packaged("@cryptoalgebra/integral-core/artifacts/contracts/AlgebraPoolDeployer.sol/AlgebraPoolDeployer.json"),
+      algebraOldFactory: packaged("@cryptoalgebra/core/artifacts/contracts/AlgebraFactory.sol/AlgebraFactory.json"),
+      algebraOldDeployer: packaged("@cryptoalgebra/core/artifacts/contracts/AlgebraPoolDeployer.sol/AlgebraPoolDeployer.json"),
+      algebraOldFeeKeeper: packaged("@cryptoalgebra/core/artifacts/contracts/DataStorageOperator.sol/DataStorageOperator.json"),
+      algebraHelper: own("AlgebraHelper"),
+      // PancakeSwap Infinity, compiled from its own source.
+      infinityVault: infinity("Vault"),
+      infinityManager: infinity("CLPoolManager"),
+      infinityHelper: own("InfinityHelper"),
+      infinityHook: own("InfinityHelper", "InfinityWatchingHook"),
     };
   }
   return compiled;
@@ -289,10 +318,123 @@ export async function market(chain) {
     return address;
   };
 
+  // ---- Algebra: today's contracts and the first version's, each with its own factory ----
+  let algebra; // deployed the first time a test asks for an Algebra pool
+  const algebraSetup = async () => {
+    if (algebra) return algebra;
+    // Today's factory and pool deployer name each other: the deployer's address is known before it exists.
+    const nonce = await chain.client.getTransactionCount({ address: trader });
+    const deployerToBe = getContractAddress({ from: trader, nonce: BigInt(nonce + 1) });
+    const factory = await chain.deploy(c.algebraFactory, [deployerToBe]);
+    const deployer = await chain.deploy(c.algebraDeployer, [factory]);
+    if (deployer !== deployerToBe.toLowerCase()) throw new Error("Algebra's pool deployer is not where the factory expects it");
+    const oldDeployer = await chain.deploy(c.algebraOldDeployer);
+    const oldFactory = await chain.deploy(c.algebraOldFactory, [oldDeployer, trader]);
+    await chain.write(0, oldDeployer, c.algebraOldDeployer.abi, "setFactory", [oldFactory]);
+    const helper = await chain.deploy(c.algebraHelper);
+    return (algebra = { factory, oldFactory, helper });
+  };
+
+  /**
+   * An Algebra pool priced at amountB of `b` per amountA of `a`, with liquidity around that
+   * price. With `old`, a pool of Algebra's first version.
+   */
+  const algebraPool = async (a, b, amountA, amountB, { old = false, liquidity = units(50_000), width = 6000 } = {}) => {
+    const { factory, oldFactory, helper } = await algebraSetup();
+    const [at, abi] = old ? [oldFactory, ABI.algebraOldFactory] : [factory, ABI.algebraFactory];
+    await chain.write(0, at, abi, "createPool", old ? [a, b] : [a, b, "0x"], 25_000_000n); // the first version's pool is a large contract
+    const pool = (await chain.read(at, abi, "poolByPair", [a, b])).toLowerCase();
+    if (old) {
+      // The first version's factory works out where the pool will be from a hash of the pool's
+      // code, and the published build of the pool is not the one that hash was taken from. So the
+      // contract that keeps the pool's fee was told a wrong address for its pool: put in its place
+      // the same contract, told the right one. The pool itself is the published one, untouched.
+      const keeper = await chain.read(pool, ABI.algebraOldPool, "dataStorageOperator");
+      const right = await chain.deploy(c.algebraOldFeeKeeper, [pool]);
+      await chain.rpc("anvil_setCode", [keeper, await chain.client.getCode({ address: right })]);
+    }
+    const aIs0 = BigInt(a) < BigInt(b);
+    const price = aIs0 ? sqrtPriceX96(amountB, amountA) : sqrtPriceX96(amountA, amountB);
+    await chain.write(0, pool, ABI.algebraPool, "initialize", [price]);
+    const [, tick] = await chain.read(pool, old ? ABI.algebraOldPool : ABI.algebraPool, "globalState");
+    const spacing = await chain.read(pool, ABI.algebraPool, "tickSpacing");
+    const middle = Math.round(tick / spacing) * spacing;
+    for (const t of [a, b]) await chain.write(0, t, ABI.token, "mint", [helper, units(1e12)]);
+    await chain.write(0, helper, c.algebraHelper.abi, "mint", [pool, middle - width, middle + width, liquidity]);
+    return pool;
+  };
+
+  /** Adds a position to an Algebra pool, `below` and `above` ticks away from where the price is. */
+  const algebraPosition = async (pool, below, above, liquidity) => {
+    const state = await chain.rpc("eth_call", [{ to: pool, data: "0xe76c01e4" }, "latest"]); // globalState(): the tick comes second
+    const tick = Number(BigInt.asIntN(24, BigInt("0x" + state.slice(66, 130))));
+    const spacing = await chain.read(pool, ABI.algebraPool, "tickSpacing");
+    const middle = Math.round(tick / spacing) * spacing;
+    await chain.write(0, algebra.helper, c.algebraHelper.abi, "mint", [pool, middle - below, middle + above, liquidity]);
+  };
+
+  /** Swaps on an Algebra pool, paying from the helper's balance. */
+  const algebraSwap = async (pool, tokenIn, amountIn) => {
+    const token0 = (await chain.read(pool, ABI.algebraPool, "token0")).toLowerCase();
+    await chain.write(0, tokenIn, ABI.token, "mint", [algebra.helper, amountIn]);
+    await chain.write(0, algebra.helper, c.algebraHelper.abi, "swap", [pool, token0 === tokenIn, amountIn]);
+  };
+
+  // ---- PancakeSwap Infinity: its Vault, the manager of its concentrated-liquidity pools, and a helper ----
+  let infinity;
+  const infinitySetup = async () => {
+    if (infinity) return infinity;
+    const vault = await chain.deploy(c.infinityVault);
+    const manager = await chain.deploy(c.infinityManager, [vault]);
+    await chain.write(0, vault, c.infinityVault.abi, "registerApp", [manager]);
+    const helper = await chain.deploy(c.infinityHelper, [vault, manager]);
+    await chain.rpc("anvil_setBalance", [helper, "0x" + (10n ** 30n).toString(16)]);
+    return (infinity = { vault, manager, helper });
+  };
+
+  /**
+   * An Infinity pool priced at amountB of `b` per amountA of `a`, with liquidity around that price.
+   * With `native`, `a` is the wrapped token and the pool holds the coin itself. `hooks` is a hook
+   * contract and `hookBits` the functions of it that are called. Returns { id, key }.
+   */
+  const infinityPool = async (a, b, amountA, amountB, { fee = 2500, spacing = 50, liquidity = units(50_000), width = 6000, hooks = NO_HOOK, hookBits = 0, native = false } = {}) => {
+    const { manager, helper } = await infinitySetup();
+    const currencyA = native ? NO_HOOK : a;
+    const aIs0 = BigInt(currencyA) < BigInt(b);
+    const parameters = numberToHex((BigInt(spacing) << 16n) | BigInt(hookBits), { size: 32 });
+    const key = { currency0: aIs0 ? currencyA : b, currency1: aIs0 ? b : currencyA, hooks, poolManager: manager, fee, parameters };
+    const price = aIs0 ? sqrtPriceX96(amountB, amountA) : sqrtPriceX96(amountA, amountB);
+    const receipt = await chain.write(0, manager, c.infinityManager.abi, "initialize", [key, price]);
+    const created = receipt.logs.find((log) => log.topics[0] === TOPIC.infinityInitialize);
+    const tick = Number(BigInt.asIntN(24, BigInt("0x" + created.data.slice(2 + 4 * 64, 2 + 5 * 64))));
+    const middle = Math.round(tick / spacing) * spacing;
+    for (const t of [key.currency0, key.currency1]) if (t !== NO_HOOK) await chain.write(0, t, ABI.token, "mint", [helper, units(1e12)]);
+    await chain.write(0, helper, c.infinityHelper.abi, "add", [key, middle - width, middle + width, liquidity]);
+    return { id: infinityPoolId(key, manager), key, middle };
+  };
+
+  /** Adds a position to an Infinity pool, `below` and `above` ticks away from where it was created. */
+  const infinityPosition = async ({ key, middle }, below, above, liquidity) =>
+    chain.write(0, infinity.helper, c.infinityHelper.abi, "add", [key, middle - below, middle + above, liquidity]);
+
+  /** Swaps on an Infinity pool, paying from the helper's balance. `tokenIn` is the wrapped token for the native coin. */
+  const infinitySwap = async ({ key }, tokenIn, amountIn) => {
+    const zeroForOne = key.currency0 === tokenIn || (key.currency0 === NO_HOOK && key.currency1 !== tokenIn);
+    const currency = zeroForOne ? key.currency0 : key.currency1;
+    if (currency !== NO_HOOK) await chain.write(0, currency, ABI.token, "mint", [infinity.helper, amountIn]);
+    await chain.write(0, infinity.helper, c.infinityHelper.abi, "swap", [key, zeroForOne, amountIn]);
+  };
+
+  /** An Infinity hook that only watches swaps (it asks to be called before each one: bit 6). */
+  const infinityHook = async () => ({ hooks: await chain.deploy(c.infinityHook), hookBits: 1 << 6 });
+
   /** Deploys the executor: wallet 1 owns it, wallet 2 operates it. */
   const executor = () => chain.deploy(c.executor, [chain.addresses[1], chain.addresses[2]]);
 
-  return { multicall, v2Factories, v3Factory, helper, token, v2Pair, v2Swap, v3Pool, v3Position, v3Swap, v4, wrapped, v4Pool, v4Position, v4Swap, watchingHook, executor, contracts: c };
+  return {
+    multicall, v2Factories, v3Factory, helper, token, v2Pair, v2Swap, v3Pool, v3Position, v3Swap, v4, wrapped, v4Pool, v4Position, v4Swap, watchingHook, executor, contracts: c,
+    algebraSetup, algebraPool, algebraPosition, algebraSwap, infinitySetup, infinityPool, infinityPosition, infinitySwap, infinityHook,
+  };
 }
 
 /** All pool events of the chain so far, grouped by block, oldest first. */

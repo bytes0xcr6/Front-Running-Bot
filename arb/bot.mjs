@@ -8,6 +8,18 @@ import { rehearse } from "./executor.mjs";
 const STRIKES_TO_BAN = 3;
 const BAN_MS = 10 * 60_000;
 const HOOK_BAN_MS = 6 * 3600_000; // a V4 pool whose hook would not let a trade through
+
+/**
+ * How long a pool that keeps failing its rehearsals is set aside: ten minutes
+ * the first time, an hour the second, six hours from then on. A token that
+ * only lets its own addresses move it does not change its mind, and asking
+ * the node again every ten minutes is wasted work. A rehearsal that passes
+ * starts the count again.
+ */
+export function benchTime(pool) {
+  if (pool.hooked) return HOOK_BAN_MS;
+  return Math.min(BAN_MS * 6 ** (pool.benches ?? 0), HOOK_BAN_MS);
+}
 const TICKS_PER_BLOCK = 8; // V3 pools whose ticks are loaded in one go
 const TICKS_PAUSE_MS = 3000; // before asking again for the same pool
 const FEE_CHECK_MS = 60_000; // how often to read again the fee of a V3 pool whose fee has never moved
@@ -34,9 +46,11 @@ export class Bot {
     this.maxRehearsals = maxRehearsals;
     this.multicall = multicall;
     this.alsoOnNewest = alsoOnNewest;
-    this.book = new Book({ v4: chain.v4?.manager });
-    // What the loader needs to describe the chain's Uniswap V4 pools (see loader.mjs).
-    this.v4 = chain.v4 && { ...chain.v4, native: chain.native, keys: { get: (id) => this.book.pools.get(id)?.key } };
+    this.book = new Book({ v4: chain.v4?.manager, infinity: chain.infinity?.manager });
+    // What the loader needs to describe the chain's Uniswap V4 and PancakeSwap Infinity pools (see loader.mjs).
+    const keys = { get: (id) => this.book.pools.get(id)?.key };
+    this.v4 = chain.v4 && { ...chain.v4, native: chain.native, keys };
+    this.infinity = chain.infinity && { ...chain.infinity, native: chain.native, keys };
     this.engine = new Engine(this.book, chain, { minNetUsd });
     this.benched = []; // pools set aside because their trades keep failing, oldest first
     this.block = 0; // the newest block whose events we have seen
@@ -91,7 +105,7 @@ export class Bot {
     const pools = new Set();
     for (const { cycle } of candidates.slice(0, this.maxRehearsals)) {
       for (const { pool } of cycle) {
-        if (pool.v3 && (pool.feeMoves || now - (pool.feeReadAt ?? 0) > FEE_CHECK_MS)) pools.add(pool);
+        if (pool.v3 && !pool.algebra && (pool.feeMoves || now - (pool.feeReadAt ?? 0) > FEE_CHECK_MS)) pools.add(pool);
       }
     }
     return pools.size > 0 && (await this.readFees([...pools], this.block)) > 0;
@@ -166,7 +180,7 @@ export class Bot {
    */
   async learn(addresses) {
     if (addresses.length === 0) return [];
-    const described = await describePools(this.rpc, addresses, this.multicall, this.v4);
+    const described = await describePools(this.rpc, addresses, this.multicall, this.v4, this.infinity);
     const ready = [];
     for (const address of addresses) {
       this.onPool?.(address, described.get(address));
@@ -222,7 +236,9 @@ export class Bot {
     const exact = result.profit === candidate.profit;
     for (const { pool } of candidate.cycle) {
       pool.strikes = 0;
-      if (exact && !pool.hooked) pool.proven = true; // a hook can change its mind: always rehearse through it
+      pool.benches = 0;
+      // A hook can change its mind, and an Algebra pool sets its fee again at every swap: always rehearse through those.
+      if (exact && !pool.hooked && !pool.algebra) pool.proven = true;
     }
     const profitUsd = this.engine.usd(candidate.base, result.profit);
     const gasUsd = result.gas
@@ -249,8 +265,8 @@ export class Bot {
     }
     for (const { pool } of candidate.cycle) {
       pool.proven = false;
-      // A pool with a hook that keeps failing is not worth asking again every ten minutes.
-      if (++pool.strikes >= STRIKES_TO_BAN) this.#bench(pool, pool.hooked ? HOOK_BAN_MS : BAN_MS);
+      // A pool that keeps failing is set aside, for longer each time.
+      if (++pool.strikes >= STRIKES_TO_BAN) this.#bench(pool, benchTime(pool));
     }
   }
 
@@ -258,6 +274,7 @@ export class Bot {
     if (pool.banned) return;
     pool.banned = true;
     pool.proven = false;
+    pool.benches = (pool.benches ?? 0) + 1;
     this.benched.push({ pool, until: Date.now() + ms });
     this.benched.sort((a, b) => a.until - b.until);
   }

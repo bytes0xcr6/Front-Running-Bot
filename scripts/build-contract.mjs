@@ -29,6 +29,11 @@ export function build() {
   };
 }
 
+/** Compiles PancakeSwap Infinity's own contracts, which the tests deploy (profile "infinity" in foundry.toml). */
+export function buildInfinity() {
+  execFileSync(foundryTool("forge"), ["build", "--root", root, "--quiet"], { stdio: "inherit", env: { ...process.env, FOUNDRY_PROFILE: "infinity" } });
+}
+
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   writeFileSync(join(root, "arb/ArbExecutor.json"), JSON.stringify(build(), null, 2) + "\n");
   console.log("Wrote arb/ArbExecutor.json");

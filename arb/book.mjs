@@ -1,7 +1,7 @@
 // The bot's picture of every pool it has seen: who trades what, and at which
 // price. Built only from the pools' own events, so it needs no polling.
 import { decode } from "./events.mjs";
-import { lastAtOrBelow, v2ImpliedFee } from "./math.mjs";
+import { lastAtOrBelow, v2ImpliedFee, v3ImpliedFee } from "./math.mjs";
 
 const NONE = [];
 const STRAY = 10_000n; // input on the side that pays out is ignored when it is this many times smaller
@@ -17,6 +17,7 @@ const blank = () => ({
   widen: undefined, wantsWider: undefined,
   feeMoves: undefined, feeReadAt: undefined, proven: false,
   v4: undefined, manager: undefined, hooks: undefined, keyFee: undefined, feeBack: undefined, native: undefined, hooked: undefined, stateSlot: undefined,
+  infinity: undefined, vault: undefined, parameters: undefined, algebra: undefined, grid: undefined,
   keep: undefined, keepOfFee: undefined, room0: undefined, room1: undefined, roomSqrtPrice: undefined, roomLiquidity: undefined, roomTick: undefined,
 });
 
@@ -30,9 +31,10 @@ export class Book {
    * @param v4 the chain's Uniswap V4 PoolManager, if it has one. Its pools have no
    *        address of their own: the book knows each by its id (32 bytes), and
    *        only this contract's events are taken as theirs.
+   * @param infinity the same for PancakeSwap Infinity: its pool manager.
    */
-  constructor({ v4 } = {}) {
-    this.v4 = v4?.toLowerCase();
+  constructor({ v4, infinity } = {}) {
+    this.managers = new Set([v4, infinity].filter(Boolean).map((address) => address.toLowerCase()));
   }
 
   /**
@@ -109,7 +111,7 @@ export class Book {
     event.block = Number(log.blockNumber);
     let address = log.address;
     if (event.id !== undefined) {
-      if (address !== this.v4) return null; // anybody can emit an event that looks like the PoolManager's
+      if (!this.managers.has(address)) return null; // anybody can emit an event that looks like a pool manager's
       address = event.id;
     }
     let pool = this.pools.get(address);
@@ -163,13 +165,16 @@ export class Book {
 
       case "v3swap":
         if (!pool.v3) return false;
+        // An Algebra pool sets its fee swap by swap and does not say which it charged: the
+        // swap itself does, from where the price was to where it went.
+        if (pool.algebra) this.#learnFee(pool, event);
         pool.sqrtPrice = event.sqrtPrice;
         pool.liquidity = event.liquidity;
         pool.tick = event.tick;
         pool.asOfBlock = event.block;
         pool.asOfIndex = event.index;
         setV3Floats(pool);
-        // A V4 swap says what it was charged, in the direction it went (the trader's own amount is negative).
+        // A V4 or Infinity swap says what it was charged, in the direction it went (the trader's own amount is negative).
         if (event.fee !== undefined && (event.amount0 < 0n || event.amount1 < 0n)) {
           const back = pool.feeBack ?? pool.fee;
           if (event.amount0 < 0n) this.setFee(pool, event.fee, back);
@@ -194,6 +199,23 @@ export class Book {
         return true;
     }
     return false;
+  }
+
+  /**
+   * What an Algebra pool charged for this swap, worked out from the pool as it was just
+   * before (see v3ImpliedFee), and kept as its fee in that direction until the next one.
+   */
+  #learnFee(pool, event) {
+    // Only when what we hold is the pool right before this swap, and the swap stayed in one
+    // stretch of liquidity (a swap that crosses ticks does not say how much it paid on each side).
+    const follows = event.block > pool.asOfBlock || (event.block === pool.asOfBlock && event.index > pool.asOfIndex);
+    if (!follows || pool.liquidity !== event.liquidity || !(pool.sqrtPrice > 0n)) return;
+    const zeroForOne = event.amount0 > 0n;
+    const fee = v3ImpliedFee(pool.sqrtPrice, event.sqrtPrice, pool.liquidity, zeroForOne ? event.amount0 : event.amount1, zeroForOne);
+    if (fee === null) return;
+    const [forth, back] = [pool.fee ?? fee, pool.feeBack ?? pool.fee ?? fee];
+    if (zeroForOne) this.setFee(pool, fee, back);
+    else this.setFee(pool, forth, fee);
   }
 }
 
@@ -246,6 +268,6 @@ export function setV3State(pool, sqrtPrice, tick, liquidity) {
 /** True when we know enough about the pool to price a swap through it. */
 export function usable(pool) {
   if (pool.ignored || pool.early || pool.banned) return false;
-  if (pool.v3) return pool.liquidity > 0n && pool.sqrtPrice > 0n;
+  if (pool.v3) return pool.fee != null && pool.liquidity > 0n && pool.sqrtPrice > 0n;
   return pool.fee != null && pool.reserve0 > 0n && pool.reserve1 > 0n;
 }

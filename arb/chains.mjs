@@ -15,6 +15,11 @@
 // `v4` is Uniswap V4 on the chain: its PoolManager, the one contract that holds
 // every V4 pool, and its PositionManager, which is asked what a pool is made of.
 //
+// `infinity` is PancakeSwap Infinity on the chain: the manager of its
+// concentrated-liquidity pools and the Vault that holds their tokens. Algebra
+// pools (QuickSwap, Camelot, THENA...) need no setting: they are recognised by
+// how they answer.
+//
 // `settleMs` is how long to wait for more events of a block before acting on
 // those that arrived: the longest pause seen between events of the same block
 // in 99 blocks out of 100, measured on the public WebSocket nodes. Acting on
@@ -49,6 +54,7 @@ export const CHAINS = {
   bsc: {
     id: 56,
     v4: { manager: "0x28e2ea090877bf75740558f6bfb36a5ffee9e9df", positions: "0x7a4a5c919ae2541aed11041a1aeee68f1287f95b" },
+    infinity: { manager: "0xa0ffb9c1ce1fe56963b0321b32e7a0302114058b", vault: "0x238a358808379702088667322f80ac48bad5e6c4" },
     http: "https://bsc.blockrazor.xyz",
     ws: "wss://bsc-rpc.publicnode.com",
     logChunk: 20,
@@ -70,6 +76,7 @@ export const CHAINS = {
   base: {
     id: 8453,
     v4: { manager: "0x498581ff718922c3f8e6a244956af099b2652b2b", positions: "0x7c5f5a4bbd8fd63184577525326123b519429bdc" },
+    infinity: { manager: "0xa0ffb9c1ce1fe56963b0321b32e7a0302114058b", vault: "0x238a358808379702088667322f80ac48bad5e6c4" },
     http: ["https://base.gateway.tenderly.co", "https://base.drpc.org", "https://1rpc.io/base"],
     ws: "wss://base.drpc.org",
     logChunk: 100,
@@ -275,6 +282,7 @@ export const CHAINS = {
   arc: {
     id: 5042,
     v4: { manager: "0x8366a39cc670b4001a1121b8f6a443a643e40951", positions: "0x6049c9a0e26405c0985f9e3685c87d0ae917f82b" },
+    infinity: { manager: "0xa0ffb9c1ce1fe56963b0321b32e7a0302114058b", vault: "0x238a358808379702088667322f80ac48bad5e6c4" },
     http: ["https://rpc.mainnet.arc.io", "https://rpc.quicknode.mainnet.arc.io", "https://rpc-arc.blockmachine.io"],
     ws: "wss://rpc.mainnet.arc.io",
     logChunk: 2000,

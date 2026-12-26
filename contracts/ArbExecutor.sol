@@ -2,7 +2,8 @@
 pragma solidity 0.8.28;
 
 /// Runs one arbitrage cycle (token A -> ... -> token A) across Uniswap V2 style
-/// pairs, Uniswap V3 style pools and Uniswap V4 pools, in a single transaction.
+/// pairs, Uniswap V3 style pools (Algebra's among them), Uniswap V4 pools and
+/// PancakeSwap Infinity pools, in a single transaction.
 ///
 /// It needs no capital: the first pool hands over its output before it is paid
 /// (a flash swap), the other swaps turn that output back into the first token,
@@ -23,6 +24,11 @@ pragma solidity 0.8.28;
 /// path then names its wrapped token, and the coin is wrapped and unwrapped on
 /// the way.
 ///
+/// PancakeSwap Infinity works the same way with two contracts instead of one: a
+/// pool manager that swaps, and a Vault that is locked and unlocked and keeps the
+/// accounts. A cycle may cross both houses, Uniswap's and PancakeSwap's: one is
+/// opened inside the other, and what leaves one is paid into the other.
+///
 /// The gain goes to `owner` at the end of every call, so in normal use the
 /// contract holds nothing between transactions. Each hop trades only what the
 /// previous hop delivered, never tokens that were already sitting here, so the
@@ -35,7 +41,7 @@ contract ArbExecutor {
     // What the next pool callback must match. Transient storage is cleared at the
     // end of every transaction.
     address private transient _pool; // the only pool allowed to call back, once
-    uint256 private transient _mode; // 1: first hop V2, 2: first hop V3, 3: later V3 hop, 4: unlocking the V4 PoolManager
+    uint256 private transient _mode; // 1: first hop V2, 2: first hop V3, 3: later V3 hop, 4: opening a V4 PoolManager or an Infinity Vault
     bytes32 private transient _pathHash; // the path execute() was given
     uint256 private transient _held; // second token already here before the trade
     address private transient _payToken; // later V3 hop: the token we pay with
@@ -43,6 +49,7 @@ contract ArbExecutor {
 
     uint256 private constant HOP = 44; // bytes per hop: pool 20, tokenIn 20, flags 1, fee 3
     uint256 private constant V4_EXTRA = 23; // more bytes for a V4 hop: hooks 20, tick spacing 3
+    uint256 private constant INFINITY_EXTRA = 72; // for an Infinity hop: vault 20, hooks 20, parameters 32
     uint256 private constant V4_POOLS_SLOT = 6; // where the PoolManager keeps its pools
     uint256 private constant FEE_UNITS = 1_000_000;
     uint160 private constant MIN_PRICE = 4295128739 + 1;
@@ -57,15 +64,19 @@ contract ArbExecutor {
     error WrongPayment();
 
     struct Hop {
-        address pool; // for a V4 hop, the PoolManager
-        address tokenIn; // the wrapped token, when a V4 pool takes the native coin
+        address pool; // for a V4 or Infinity hop, the pool manager
+        address tokenIn; // the wrapped token, when a V4 or Infinity pool takes the native coin
         bool zeroForOne;
         bool v3;
-        bool v4;
-        bool native; // V4: the pool's first currency is the native coin
+        bool algebra; // V3 style, but its state is read from globalState() and not from slot0()
+        bool v4; // the pool lives in a house that keeps the accounts: Uniswap V4 or PancakeSwap Infinity
+        bool infinity; // which of the two
+        bool native; // V4, Infinity: the pool's first currency is the native coin
         uint256 fee;
-        address hooks; // V4
+        address house; // V4: the PoolManager itself; Infinity: its Vault
+        address hooks; // V4, Infinity
         int24 spacing; // V4
+        bytes32 parameters; // Infinity: tick spacing and which hook functions are called
         uint256 next; // where the next hop starts in the path
     }
 
@@ -93,12 +104,14 @@ contract ArbExecutor {
     }
 
     /// @param path hops of 44 bytes each: pool, tokenIn, flags (bit 0: tokenIn is the
-    ///        pool's token0; bit 1: V3 style pool; bit 2: V4 pool; bit 3: that V4 pool's
-    ///        first currency is the native coin), fee in millionths. A V2 style pair is
+    ///        pool's token0; bit 1: V3 style pool; bit 2: V4 or Infinity pool; bit 3: that
+    ///        pool's first currency is the native coin; bit 4: an Algebra pool; bit 5:
+    ///        PancakeSwap Infinity), fee in millionths. A V2 style pair is
     ///        traded with that fee; for a V3 style pool, which charges its own, it only
     ///        serves `attempt` to judge whether the trade is still worth making.
     ///        A V4 hop names the PoolManager as its pool and the pool's own fee, and is
-    ///        followed by 23 more bytes: the pool's hook and its tick spacing.
+    ///        followed by 23 more bytes: the pool's hook and its tick spacing. An Infinity
+    ///        hop names the pool manager and is followed by 72: Vault, hook, parameters.
     ///        The output of each hop is the input of the next; the last hop must
     ///        return the first hop's tokenIn.
     /// @param amountIn how much of the first token to borrow from the first pool.
@@ -145,15 +158,12 @@ contract ArbExecutor {
         _pathHash = keccak256(path);
         _held = _balance(_hop(path, first.next).tokenIn);
 
-        address manager = _managerOf(path);
-        if (manager == address(0)) {
+        (address house, bool vault,,) = _houses(path);
+        if (house == address(0)) {
             _first(first, amountIn, path);
         } else {
-            // There is a V4 pool on the way: the whole cycle runs while its PoolManager is unlocked.
-            _pool = manager;
-            _mode = 4;
-            IPoolManager(manager).unlock(abi.encode(amountIn, path));
-            if (_pool != address(0)) revert UnexpectedCallback();
+            // There is a V4 or Infinity pool on the way: the whole cycle runs while its house is open.
+            _open(house, vault, abi.encode(amountIn, path));
         }
         _mode = 0;
 
@@ -163,6 +173,16 @@ contract ArbExecutor {
         }
         profit = balanceAfter - balanceBefore;
         _send(first.tokenIn, owner, balanceAfter);
+    }
+
+    /// Opens a house (Uniswap V4's PoolManager, or PancakeSwap Infinity's Vault), which
+    /// calls back with `data` and expects every account to be even when that returns.
+    function _open(address house, bool vault, bytes memory data) private {
+        _pool = house;
+        _mode = 4;
+        if (vault) IVault(house).lock(data);
+        else IPoolManager(house).unlock(data);
+        if (_pool != address(0)) revert UnexpectedCallback();
     }
 
     /// The first swap of the cycle. A V2 or V3 style pool hands over its output and calls
@@ -194,7 +214,8 @@ contract ArbExecutor {
     receive() external payable {}
 
     /// Pools call back under different names (uniswapV2Call, pancakeCall, hook,
-    /// uniswapV3SwapCallback, pancakeV3SwapCallback, unlockCallback...), so every
+    /// uniswapV3SwapCallback, pancakeV3SwapCallback, algebraSwapCallback, unlockCallback,
+    /// lockAcquired...), so every
     /// callback lands here. Only the contract we are calling right now is accepted,
     /// and only once.
     fallback(bytes calldata) external returns (bytes memory) {
@@ -213,11 +234,15 @@ contract ArbExecutor {
 
         bytes memory path;
         if (mode == 4) {
-            // The V4 PoolManager is unlocked and hands back what we gave it: the trade starts now.
+            // The house is open and hands back what we gave it.
+            bytes memory data = abi.decode(msg.data[4:], (bytes));
             uint256 amountIn;
-            (amountIn, path) = abi.decode(abi.decode(msg.data[4:], (bytes)), (uint256, bytes));
+            (amountIn, path) = abi.decode(data, (uint256, bytes));
             if (keccak256(path) != _pathHash) revert BadPath();
-            _first(_hop(path, 0), amountIn, path);
+            (address outer,, address inner, bool vault) = _houses(path);
+            // A cycle through both houses opens the second inside the first; then the trade starts.
+            if (inner != address(0) && msg.sender == outer) _open(inner, vault, data);
+            else _first(_hop(path, 0), amountIn, path);
             return abi.encode(""); // it expects bytes back
         }
 
@@ -246,11 +271,12 @@ contract ArbExecutor {
     /// Every swap after the first, and then the payment of the first.
     ///
     /// `amount` is what the previous swap delivered. It is either tokens held here, or
-    /// (`credit`) a balance in our favour with the V4 PoolManager, in the native coin when
-    /// `native` says so. Credit goes straight into the next V4 swap when that pool takes the
-    /// same currency; before any other pool it is collected.
+    /// (`credit`) a balance in our favour with a house (a V4 PoolManager or an Infinity
+    /// Vault), in the native coin when `native` says so. Credit goes straight into the next
+    /// swap when that pool is in the same house and takes the same currency; before any
+    /// other pool it is collected.
     function _rest(bytes memory path, Hop memory first, uint256 owed, uint256 amount, bool credit) private {
-        address manager = first.pool; // the PoolManager the credit is with, when there is credit
+        address house = first.house; // where the credit is, when there is credit
         bool native = first.v4 && first.native && !first.zeroForOne;
         for (uint256 at = first.next; at < path.length;) {
             Hop memory hop = _hop(path, at);
@@ -258,18 +284,18 @@ contract ArbExecutor {
             address tokenOut = at < path.length ? _hop(path, at).tokenIn : first.tokenIn;
             if (hop.v4) {
                 bool wantsNative = hop.native && hop.zeroForOne;
-                if (!credit) manager = hop.pool;
-                if (credit && native != wantsNative) {
-                    amount = _collect(manager, hop.tokenIn, amount, native);
+                if (credit && (native != wantsNative || house != hop.house)) {
+                    amount = _collect(house, hop.tokenIn, amount, native);
                     credit = false;
                 }
-                if (!credit) _pay(manager, hop.tokenIn, amount, wantsNative);
+                house = hop.house;
+                if (!credit) _pay(house, hop.tokenIn, amount, wantsNative);
                 amount = _swapV4(hop, tokenOut, amount);
                 credit = true;
                 native = hop.native && !hop.zeroForOne;
             } else {
                 if (credit) {
-                    amount = _collect(manager, hop.tokenIn, amount, native);
+                    amount = _collect(house, hop.tokenIn, amount, native);
                     credit = false;
                 }
                 uint256 heldOut = _balance(tokenOut);
@@ -279,25 +305,26 @@ contract ArbExecutor {
         }
         if (amount <= owed) revert Unprofitable(owed, amount);
         if (!first.v4) {
-            if (credit) _collect(manager, first.tokenIn, amount, native);
+            if (credit) _collect(house, first.tokenIn, amount, native);
             _send(first.tokenIn, first.pool, owed);
-        } else if (credit && native == (first.native && first.zeroForOne)) {
-            // The last swap left with the PoolManager the same currency the first swap owes
+        } else if (credit && house == first.house && native == (first.native && first.zeroForOne)) {
+            // The last swap left with the house the same currency the first swap owes
             // it: they cancel out there, and only the gain is collected.
-            _collect(manager, first.tokenIn, amount - owed, native);
+            _collect(house, first.tokenIn, amount - owed, native);
         } else {
-            if (credit) _collect(manager, first.tokenIn, amount, native);
-            _pay(manager, first.tokenIn, owed, first.native && first.zeroForOne);
+            if (credit) _collect(house, first.tokenIn, amount, native);
+            _pay(first.house, first.tokenIn, owed, first.native && first.zeroForOne);
         }
     }
 
-    /// Swaps exactly `amountIn` on a V4 pool, while its PoolManager is unlocked. What comes
-    /// out stays with the PoolManager as credit, and what goes in as debt.
+    /// Swaps exactly `amountIn` on a V4 or Infinity pool, while its house is open. What comes
+    /// out stays with the house as credit, and what goes in as debt.
     function _swapV4(Hop memory hop, address tokenOut, uint256 amountIn) private returns (uint256 out) {
         if (amountIn > uint256(type(int256).max)) revert BadPath();
-        int256 delta = IPoolManager(hop.pool).swap(
-            _key(hop, tokenOut), SwapParams(hop.zeroForOne, -int256(amountIn), hop.zeroForOne ? MIN_PRICE : MAX_PRICE), ""
-        );
+        SwapParams memory params = SwapParams(hop.zeroForOne, -int256(amountIn), hop.zeroForOne ? MIN_PRICE : MAX_PRICE);
+        int256 delta = hop.infinity
+            ? IInfinityManager(hop.pool).swap(_infinityKey(hop, tokenOut), params, "")
+            : IPoolManager(hop.pool).swap(_key(hop, tokenOut), params, "");
         // Both amounts come in one word: the first currency's in the upper half.
         (int256 paid, int256 got) =
             hop.zeroForOne ? (delta >> 128, int256(int128(delta))) : (int256(int128(delta)), delta >> 128);
@@ -315,42 +342,59 @@ contract ArbExecutor {
         key.hooks = hop.hooks;
     }
 
-    /// Takes our credit out of the V4 PoolManager, as `token`: the native coin is wrapped
-    /// on arrival. Returns what actually arrived.
-    function _collect(address manager, address token, uint256 amount, bool native) private returns (uint256) {
+    /// What an Infinity pool is made of: the same, plus the pool manager it belongs to.
+    function _infinityKey(Hop memory hop, address tokenOut) private pure returns (InfinityKey memory key) {
+        (key.currency0, key.currency1) = hop.zeroForOne ? (hop.tokenIn, tokenOut) : (tokenOut, hop.tokenIn);
+        if (hop.native) key.currency0 = address(0);
+        key.hooks = hop.hooks;
+        key.poolManager = hop.pool;
+        key.fee = uint24(hop.fee);
+        key.parameters = hop.parameters;
+    }
+
+    /// Takes our credit out of a house, as `token`: the native coin is wrapped on arrival.
+    /// Returns what actually arrived. (An Infinity Vault answers to the same three calls
+    /// as a V4 PoolManager: take, sync and settle.)
+    function _collect(address house, address token, uint256 amount, bool native) private returns (uint256) {
         uint256 held = _balance(token);
         if (native) {
             uint256 coins = address(this).balance;
-            IPoolManager(manager).take(address(0), address(this), amount);
+            IPoolManager(house).take(address(0), address(this), amount);
             IWrapped(token).deposit{value: address(this).balance - coins}();
         } else {
-            IPoolManager(manager).take(token, address(this), amount);
+            IPoolManager(house).take(token, address(this), amount);
         }
         return _balance(token) - held;
     }
 
-    /// Pays `amount` of `token` held here into the V4 PoolManager, unwrapped first when
-    /// the pool takes the native coin.
-    function _pay(address manager, address token, uint256 amount, bool native) private {
+    /// Pays `amount` of `token` held here into a house, unwrapped first when the pool takes
+    /// the native coin.
+    function _pay(address house, address token, uint256 amount, bool native) private {
         if (native) {
             IWrapped(token).withdraw(amount);
-            IPoolManager(manager).settle{value: amount}();
+            IPoolManager(house).settle{value: amount}();
         } else {
-            IPoolManager(manager).sync(token);
-            _send(token, manager, amount);
-            IPoolManager(manager).settle();
+            IPoolManager(house).sync(token);
+            _send(token, house, amount);
+            IPoolManager(house).settle();
         }
     }
 
-    /// The PoolManager of the path's V4 hops, or zero if it has none. A path is for one
-    /// PoolManager only. Reverts if the path is not made of whole hops.
-    function _managerOf(bytes memory path) private pure returns (address manager) {
+    /// The houses the path's V4 and Infinity hops live in, in the order they come up:
+    /// none, one, or two (and whether each is an Infinity Vault). Reverts if there are
+    /// more, or if the path is not made of whole hops.
+    function _houses(bytes memory path)
+        private
+        pure
+        returns (address outer, bool outerVault, address inner, bool innerVault)
+    {
         for (uint256 at = 0; at < path.length;) {
             Hop memory hop = _hop(path, at);
             at = hop.next;
-            if (!hop.v4) continue;
-            if (manager != address(0) && manager != hop.pool) revert BadPath();
-            manager = hop.pool;
+            if (!hop.v4 || hop.house == outer || hop.house == inner) continue;
+            if (outer == address(0)) (outer, outerVault) = (hop.house, hop.infinity);
+            else if (inner == address(0)) (inner, innerVault) = (hop.house, hop.infinity);
+            else revert BadPath();
         }
     }
 
@@ -448,7 +492,8 @@ contract ArbExecutor {
     /// pair it behaves like until the next tick. Its fee is not asked for here: on pools
     /// that work it out on every call that costs more than the rest of the look.
     function _v3Curve(Hop memory hop) private view returns (uint256 reserveIn, uint256 reserveOut) {
-        uint256 sqrtPrice = _word(hop.pool, 0x3850c7bd) & type(uint160).max; // slot0()
+        // slot0(), or globalState() on an Algebra pool: the price comes first in both.
+        uint256 sqrtPrice = _word(hop.pool, hop.algebra ? bytes4(0xe76c01e4) : bytes4(0x3850c7bd)) & type(uint160).max;
         uint256 liquidity = _word(hop.pool, 0x1a686502) & type(uint128).max; // liquidity()
         return _curve(hop.zeroForOne, sqrtPrice, liquidity);
     }
@@ -460,6 +505,14 @@ contract ArbExecutor {
         view
         returns (uint256 reserveIn, uint256 reserveOut, uint256 fee)
     {
+        if (hop.infinity) {
+            bytes32 id = keccak256(abi.encode(_infinityKey(hop, tokenOut)));
+            (uint160 price,, uint24 protocolFees, uint24 lpFee) = IInfinityManager(hop.pool).getSlot0(id);
+            uint256 share = hop.zeroForOne ? protocolFees & 0xfff : protocolFees >> 12;
+            fee = share + lpFee - (share * lpFee) / FEE_UNITS;
+            (reserveIn, reserveOut) = _curve(hop.zeroForOne, price, IInfinityManager(hop.pool).getLiquidity(id));
+            return (reserveIn, reserveOut, fee);
+        }
         uint256 slot = uint256(keccak256(abi.encode(keccak256(abi.encode(_key(hop, tokenOut))), V4_POOLS_SLOT)));
         // One word: the price in its lowest 160 bits, then the tick, the protocol's fees
         // (12 bits each way) and the pool's own fee, 24 bits each.
@@ -590,17 +643,35 @@ contract ArbExecutor {
         hop.fee = uint24(tail);
         hop.zeroForOne = flags & 1 != 0;
         hop.v3 = flags & 2 != 0;
+        hop.algebra = flags & 16 != 0;
         if (flags & 4 != 0) {
-            uint256 extra; // hop bytes 44..76, of which 44..67 are the hook and the tick spacing
+            uint256 extra; // hop bytes 44..76
             assembly {
                 extra := mload(add(add(path, 76), at))
             }
             hop.v4 = true;
             hop.native = flags & 8 != 0;
-            hop.hooks = address(uint160(extra >> 96));
-            hop.spacing = int24(uint24(extra >> 72));
-            hop.next += V4_EXTRA;
-            if (hop.v3 || hop.next > path.length) revert BadPath();
+            if (flags & 32 != 0) {
+                // 44..64 the Vault, 64..84 the hook, 84..116 the parameters
+                uint256 hooks;
+                bytes32 parameters;
+                assembly {
+                    hooks := mload(add(add(path, 96), at))
+                    parameters := mload(add(add(path, 116), at))
+                }
+                hop.infinity = true;
+                hop.house = address(uint160(extra >> 96));
+                hop.hooks = address(uint160(hooks >> 96));
+                hop.parameters = parameters;
+                hop.next += INFINITY_EXTRA;
+            } else {
+                // 44..64 the hook, 64..67 the tick spacing
+                hop.house = hop.pool;
+                hop.hooks = address(uint160(extra >> 96));
+                hop.spacing = int24(uint24(extra >> 72));
+                hop.next += V4_EXTRA;
+            }
+            if (hop.v3 || hop.algebra || hop.next > path.length) revert BadPath();
         }
         if (hop.fee >= FEE_UNITS) revert BadPath();
     }
@@ -654,6 +725,25 @@ interface IPoolManager {
     function sync(address currency) external;
     function settle() external payable returns (uint256);
     function extsload(bytes32 slot) external view returns (bytes32);
+}
+
+struct InfinityKey {
+    address currency0;
+    address currency1;
+    address hooks;
+    address poolManager;
+    uint24 fee;
+    bytes32 parameters;
+}
+
+interface IInfinityManager {
+    function swap(InfinityKey memory key, SwapParams memory params, bytes calldata hookData) external returns (int256);
+    function getSlot0(bytes32 id) external view returns (uint160 sqrtPrice, int24 tick, uint24 protocolFee, uint24 lpFee);
+    function getLiquidity(bytes32 id) external view returns (uint128);
+}
+
+interface IVault {
+    function lock(bytes calldata data) external returns (bytes memory);
 }
 
 interface IWrapped {
