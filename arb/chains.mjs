@@ -43,6 +43,8 @@ export const CHAINS = {
       { url: "https://rpc.buildernet.org", style: "flashbots" },
     ],
     tipShare: 0.7,
+    // MEV-Share: where transactions that ask to be backrun are announced, and where bundles behind them go.
+    mevshare: { stream: "https://mev-share.flashbots.net", relays: ["https://relay.flashbots.net"] },
     native: "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2",
     bases: {
       "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2": token("WETH", 18),

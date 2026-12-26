@@ -45,7 +45,9 @@ export const ABI = {
 };
 export const NO_HOOK = "0x0000000000000000000000000000000000000000";
 
-let nextPort = 8600 + (process.pid % 300);
+// Test files run side by side, each in a process of its own: four ports apiece, so that a file
+// that starts a second chain does not land on its neighbour's.
+let nextPort = 8600 + (process.pid % 300) * 6;
 
 /** Launches anvil and waits until it answers. Returns the process, or throws with what anvil said. */
 async function launch(args, url, patient) {
@@ -78,7 +80,7 @@ async function launch(args, url, patient) {
  * A `gentle` copy asks the node behind it no faster than a public node allows,
  * and is stopped in a way that lets anvil keep what it has fetched for the next copy.
  */
-export async function startChain({ forkUrl, forkBlock, fifo, gentle, chainId = 31337, patience = 30_000 } = {}) {
+export async function startChain({ forkUrl, forkBlock, fifo, gentle, fresh, chainId = 31337, patience = 30_000 } = {}) {
   const port = nextPort++;
   const args = ["--port", String(port), "--silent", "--block-base-fee-per-gas", "0", "--gas-price", "1000000000"];
   // Algebra's first version is published unoptimised, larger than a chain allows a contract to be.
@@ -88,6 +90,8 @@ export async function startChain({ forkUrl, forkBlock, fifo, gentle, chainId = 3
   if (forkUrl) args.push(...(gentle ? ["--compute-units-per-second", "250"] : ["--no-rate-limit"]));
   if (forkBlock) args.push("--fork-block-number", String(forkBlock));
   if (fifo) args.push("--order", "fifo");
+  // A copy of a chain that goes on changing: nothing read from it is kept on disk.
+  if (fresh) args.push("--no-storage-caching");
   const url = `http://127.0.0.1:${port}`;
   let child;
   // A public node may refuse the first requests of a copy (rate limits): try a few times.

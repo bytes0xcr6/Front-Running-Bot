@@ -20,6 +20,7 @@ Measure before you believe anything, including this file. `npm run study` replay
 - **Measured again with Uniswap V4**, eleven chains for 54 minutes the same afternoon: the bot found 66 trades that the node confirmed, 17 of them through a V4 pool, and exactly one was still there a block later. Of 232 gaps seen over the whole day, 4 lasted a block (1.7%). See [With Uniswap V4](#with-uniswap-v4) and [What to expect](#what-to-expect).
 - **And again with Algebra and PancakeSwap Infinity**, seven chains for 40 minutes that evening: 73 trades the node confirmed ($10.18), 16 of them through an Algebra pool and one through an Infinity pool. Not one was still there a block later. The new pools widen what the bot sees; they do not change who gets there first. See [With Algebra and PancakeSwap Infinity](#with-algebra-and-pancakeswap-infinity) and [Other ways to earn](#other-ways-to-earn).
 - **MEV-Share, listened to for 48 minutes** on Ethereum that night, nothing sent: six of the transactions it announced opened a gap this bot can close, $219 in all. Each was then tried for real on a local copy of its block, with the contract placed right behind the transaction: it collected $217 for 41 cents of gas. Two of the six ($140) were sandwiches by another bot, which is not a place to bid for; two ($77) had nobody right behind them. It is the first thing measured here that the bot could have won, and it rests on two events. See [MEV-Share, measured](#mev-share-measured).
+- **Sending those bundles is now built**, the announced transaction always first, and tried on local copies of the same six blocks from the hint alone: four trades made, each for what the bot expected to the cent or better, two not offered because they would not have covered their gas. No bundle has been sent to a real network: what share of the gain wins a place is not known. See [The bundle the bot would have sent](#the-bundle-the-bot-would-have-sent).
 
 ### What you need for it to pay
 
@@ -101,11 +102,12 @@ Algebra pools use Uniswap V3's math with a fee that moves: the pool (or its plug
 
 ## The contract
 
-`contracts/ArbExecutor.sol` (Solidity 0.8.28, about 800 lines, no dependencies, 14,909 bytes deployed).
+`contracts/ArbExecutor.sol` (Solidity 0.8.28, about 830 lines, no dependencies, 16,713 bytes deployed).
 
 - Borrows from the first pool (a flash swap; in V4 and Infinity, what the PoolManager or the Vault lets a trade owe until it ends), so it needs no capital of its own.
 - `execute` reverts unless the trade ends with a profit, which goes straight to the `owner`.
 - `attempt` looks first and trades only if it pays; if the gap is gone it stops without reverting. It sizes the trade itself from the pools as they are at that moment, up to the amount the bot asked for.
+- `backrun` is for a place right behind a transaction that has been announced but not mined ([MEV-Share](#backruns-through-mev-share)). It is given several cycles, looks at each as `attempt` does, trades the one that offers most, and **reverts** when none pays: a builder leaves out a bundle that reverts, so finding nothing costs nothing. It can hand a share of what the trade made to whoever builds the block (paid in the coin, when the cycle starts with the wrapped coin), and then holds the trade to the gas its own transaction has used, at the price it pays: the room a caller gives it cannot turn into a loss. Coin sent along with the call is passed on to the builder only if the trade is made.
 - Two roles. The `owner` receives the profits and can rescue tokens or change the operator. The `operator` is the key the bot signs with, and can only run trades: if it is stolen, the thief can waste its gas and nothing else.
 - Holds no funds between trades. Pools can only call back in the middle of a trade the contract started, for the path it was given, for exactly the amount it expects; the same goes for the PoolManager and for Infinity's Vault, which are only listened to while the contract itself has them open.
 
@@ -172,6 +174,40 @@ When it starts, the bot says how it will send:
 | `V4=0` | Leave Uniswap V4 out. | on where the chain has it |
 | `INFINITY=0` | Leave PancakeSwap Infinity out. | on where the chain has it |
 
+### Backruns through MEV-Share
+
+On Ethereum, some wallets and private RPCs let [MEV-Share](https://docs.flashbots.net/flashbots-mev-share/introduction) announce a pending transaction so that searchers bid to trade right behind it, and most of the bid is paid back to the sender. With `MEVSHARE=1` the bot listens to that stream too:
+
+```
+MEVSHARE=1 npm start ethereum              # dry run: says what it would offer, sends nothing
+MEVSHARE=1 npm start ethereum -- --live    # sends the bundles (needs PRIVATE_KEY and EXECUTOR, as above)
+```
+
+```
+[21:14:07] ethereum MEV-Share: listening, and saying what would be offered behind each announced transaction (nothing is sent)
+[21:14:31] ethereum hint 0x3ba5e08a 0x3cccdb(v3) > 0x0ea25c(v2): a gap of $26.10 (gas $0.85): 70% offered, $17.68, keeping $7.57
+[21:14:43] ethereum announced 0x1b5665bc is in #26717001, place 12, 1 blocks after the plan; right behind it: 0x9f2c11aa
+```
+
+What it does with a hint, in `arb/backrun.mjs`:
+
+1. **Plans from the hint alone.** When the hint gives the swap's amounts, the bot applies them to its own copy of the pools, finds the cycle that closes the gap and sizes it, then puts its pools back as the chain has them. When the hint names only the pool, it takes every cycle through that pool that starts with the wrapped coin, both ways round, and leaves the choice and the size to the contract, up to a tenth of each cycle's depth. Hints for bundles of several transactions, and cycles through pools with hooks, are left alone.
+2. **Builds one kind of bundle**: the announced transaction, named by its hint, and then the contract's `backrun`. Nothing can be put in front: the code has no way to build such a bundle, checks the one it built before sending, and the MEV-Share node refuses any other.
+3. **Offers a share, not a sum.** `BACKRUN_SHARE` of what the trade makes above its gas goes to the builder, who ranks bundles by what they pay; MEV-Share returns most of that to the sender (90% unless they chose otherwise). A cycle that starts with WETH pays inside the contract, by what the trade really made. A cycle in another token (USDC, USDT, DAI) is paid for with the operator's own ETH, sent along with the call and passed on only if the trade is made, so it is offered only when the amounts were announced; the profit still goes to the owner in that token, so **the operator needs enough ETH to cover the offer**. A bundle the operator cannot pay for (its gas at twice the current price, and the offer) is not sent, and the log says how much was missing.
+4. **Sends and waits.** The bundle is good for the next three blocks. If the announced transaction lands without it (somebody offered more, or the gap was not what the hint said), nothing was included and nothing was paid.
+
+| Setting | Meaning | Default |
+| --- | --- | --- |
+| `MEVSHARE=1` | Listen to MEV-Share and plan backruns. | off |
+| `BACKRUN_SHARE` | Part of what a backrun makes above its gas offered for the place. Nobody publishes what wins: start high and watch `right behind it:` in the log. | 0.7 |
+| `BACKRUN_MIN_USD` | The least a gap of known size must be worth to bid for it. | 0.5 |
+| `BACKRUN_BLIND=0` | Leave alone the hints that name only a pool. | on |
+| `BACKRUN_KEY`, `BACKRUN_EXECUTOR` | An operator key and a contract only for backruns (deploy a second one with that key). A key signs one transaction per block: with the same key, a backrun waiting for its place and an ordinary trade cancel each other, and whichever would land second is never included. | the same as the ordinary trades |
+| `RELAY_KEY` | Signs the requests to MEV-Share as well. | the operator key |
+| `MEVSHARE_STREAM`, `MEVSHARE_RELAY` | Another stream of hints, another node to send bundles to. | Flashbots' |
+
+In a dry run every plan is written to `ARB_LOG`, and so is where each announced transaction landed and what came right behind it: a day of that tells how often there was a place to bid for, before anything is risked. What has and has not been tried is under [The bundle the bot would have sent](#the-bundle-the-bot-would-have-sent).
+
 Risks you take in live mode: gas spent on reverted transactions; bugs in the contract or the bot; tokens that behave unexpectedly; your keys. Trading may be regulated where you live. Nothing here is financial advice.
 
 ## Learning
@@ -206,6 +242,7 @@ npm test
 | `test/arb.send.test.mjs` | Private bundles: a winning trade is included with the agreed tip; a trade that lost the race is never included and costs not a wei; requests are signed with the identity key; BSC builders get their own format. |
 | `test/arb.study.test.mjs` | The census tells arbitrage from ordinary trades and the same block from the next. |
 | `test/arb.mevshare.test.mjs` | MEV-Share, without sending: hints are read as the stream gives them (one checked against the real transaction it announced), the stream is picked up again when it drops, hints are matched to the transactions that landed and to the gaps they opened, and a sandwich is told apart from a gap left for the taking. On a local chain: the contract trades right behind a transaction of which it knows only the pool, in the same block, with the cycle that runs the wrong way costing a look. |
+| `test/arb.backrun.test.mjs` | Sending to MEV-Share, on a local chain with a stand-in for its node: the announced transaction is always first and gets the price it would have got alone; the builder is paid the agreed share of what the trade made and the sender is refunded; a bundle that finds nothing is left out and costs nothing; a rival who offers more wins; only bundles with the announced transaction first can be built, and unsigned or forged requests are refused; the contract refuses a backrun that would not pay for its own gas; liquidity the bot has not seen does not inflate a plan; the program itself, dry, with `--live`, with a key of its own for backruns, and with an operator that cannot pay. |
 | `test/arb.unit.test.mjs` | The pool math, fee learning, sizing and the engine's choices; V4 and Infinity pool ids (each checked against a real one), fees and path encoding; the fee an Algebra swap was charged. |
 | `test/arb.replay.test.mjs` | A recording of the real Base market always produces the same trades. |
 | `test/arb.node.test.mjs` | The connection: moving to another node when one is busy, following blocks by polling, and asking for events in smaller groups when a node takes few kinds at once. |
@@ -219,7 +256,7 @@ Copies Ethereum, BSC, Base, Unichain, Polygon and Arbitrum as they are right now
 
 `npm run check:chains` checks that every chain's public nodes answer and can do what the bot asks of them, that PancakeSwap Infinity's contracts are where the settings say, and that the sequencers and block builders it would send to are there (nothing is sent).
 
-Results on 26 December 2026: `npm test` 148 of 148; copies of Ethereum 12 of 12, Base 10 of 10, BSC 3 of 3, Unichain 2 of 2, Polygon 2 of 2 and Arbitrum 1 of 1, each with the profit received equal to the profit predicted (through pools that set their fee again in each block, Algebra and Slipstream, within 0.05% of it); `check:chains` 29 of 29 in one run, and in three others Arc's public WebSocket or BSC's history did not answer in time: use your own nodes.
+Results on 26 December 2026: `npm test` 164 of 164; copies of Ethereum 12 of 12, Base 10 of 10, BSC 3 of 3, Unichain 2 of 2, Polygon 2 of 2 and Arbitrum 1 of 1, each with the profit received equal to the profit predicted (through pools that set their fee again in each block, Algebra and Slipstream, within 0.05% of it); `check:chains` 29 of 29 in one run, and in three others Arc's public WebSocket or BSC's history did not answer in time: use your own nodes.
 
 Nothing has been sent to a real network: no contract deployed, no bundle, no transaction. That first step is yours.
 
@@ -352,7 +389,29 @@ All six hints gave the pool and the amounts. Each gap, tried again on a copy of 
 - **Bundles are 95% of the stream** and are named by the bundle's hash, so they cannot be followed. 1,003 of them announced a swap: what they opened is not counted here.
 - **With amounts, the bot sizes the trade; without, the contract must.** Sent blind (no limit to the size) the contract took the $65 gap ($64.85 in another replay), but on the $9.74 one, a stable pool pushed 200 ticks, it used 11.5 million gas and reverted: its own sizing takes each pool as one curve. A bundle that reverts is not included and costs nothing, but it wins nothing either.
 
-Not built: sending. A bundle to `mev_sendBundle` with the user's hash first and `attempt` second, signed with a key that holds no funds, with the contract deployed on Ethereum. The local test of that trade is in `test/arb.mevshare.test.mjs`.
+### The bundle the bot would have sent
+
+Sending is built ([Backruns through MEV-Share](#backruns-through-mev-share)) and has run in two places, neither of them a real network:
+
+- **On a local chain, against a stand-in for the MEV-Share node** that keeps the real one's rules (`test/arb.backrun.test.mjs`): it only takes bundles that name a pending transaction first, tries each on the block it would be in, drops those that revert, keeps the one that pays the builder most and refunds 90% of that to the sender. The sender gets the very price they would have got alone; a bundle that finds nothing is left out and costs nothing; a rival who offers more wins the place.
+- **On local copies of the six recorded blocks**, from the hint alone (`npm run mevshare -- report … --bundle`). The pools are rebuilt as the bot would have had them one block earlier, the hint is all it is given, and the transaction it would have signed is placed right behind the announced one. At `BACKRUN_SHARE` 0.7:
+
+| The census said | The bot expected | The owner received | Paid to the builder | Of that, back to the sender | Gas |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| $130.04 | $130.09 | $130.09 | $90.95 | $81.86 | 219,385 ($0.09) |
+| $65.13 | $65.21 | $65.21 | $45.59 | $41.03 | 763,514 ($0.11) |
+| $13.24 | $11.27 | $13.35 | $7.81 | $7.02 | 475,906 ($0.10) |
+| $9.74 | $9.80 | $9.80 | $6.81 | $6.13 | 270,002 ($0.04) |
+| $1.06 | not offered: it would not cover the gas | | | | |
+| $0.02 | not offered: it would not cover the gas | | | | |
+
+- **Four bundles, $218.45 to the owner, $151.16 to the builders, $0.34 of gas: $66.95 kept**, had every one of them won its place, which the copies cannot tell. $136.04 would have gone back to the four senders. All four routes were in USDT, so the builder was paid with the operator's ETH and the profit arrived in USDT.
+- **The first two rows are the sandwiches** of the table above: on the real chain a bot had also traded in front of those senders, which no MEV-Share bundle can do. Whatever this bundle had bid, it would have met that bot.
+- **The simulation found two faults before any money could.** In the $9.74 block the sandwicher had added liquidity in front of the sender; the bot, which did not know of it, expected $37,655 and the contract reverted. Now, when the liquidity a hint reports does not agree with the ticks the bot holds, it trusts the hint only inside the interval the price ends in: $9.80 expected, $9.80 received. And the $65 trade ran out of gas: these pools do twice the work the bot guessed. A backrun is now given three times the gas expected, and the contract holds it to what it really used.
+- **Without amounts it does much less.** The same six with a hint that names only the pool (`--blind`): one trade, on the $13.24 gap ($4.19 to the owner, $9.24 to the builder). Three had no route that starts with WETH and stopped at the look. Two were sized by the contract across a thin V3 pool and ran out of gas. None of the five would have been included, so none would have cost anything.
+- **The hints were rebuilt from the receipts** (the first recording did not keep them), with everything a hint can carry. Real hints carry less: a third of the swaps announced in that recording (774 of 2,248) gave no amounts, and some hide part of the event.
+
+Not tried: a real bundle. What share wins a place, how often the gap is still as the hint said when the block is built, and whether builders take bundles from a new searcher are things only sending can tell. Start with a dry run for a day, then small.
 
 ### Against the bots that win
 
@@ -384,11 +443,11 @@ These are estimates from a few hours of one quiet day, not a promise, and the mi
 
 ## Other ways to earn
 
-The same contract and the same exact math can serve other work that harms no trader. Researched on 26 December 2026. The first has since been [listened to and measured](#mev-share-measured), with nothing sent; **the rest is not built or tried, and every figure per day is an estimate** drawn from published totals, since nobody publishes what a small operator makes. Expect $0 in the first weeks of any of them.
+The same contract and the same exact math can serve other work that harms no trader. Researched on 26 December 2026. The first has since been [listened to, measured](#mev-share-measured) and [built](#backruns-through-mev-share), with nothing sent to a real network; **the rest is not built or tried, and every figure per day is an estimate** drawn from published totals, since nobody publishes what a small operator makes. Expect $0 in the first weeks of any of them.
 
 | | What | Why it suits this bot | Estimate for a small operator | First step |
 | --- | --- | --- | --- | --- |
-| 1 | **Backruns with a refund to the user**, on Ethereum: MEV-Share (open), then MEV Blocker and Blink (with a key) | Users who choose a private RPC let searchers bid to trade *behind* them, and most of the bid goes back to the user. It is the legitimate way to hear of a trade before its block. The stream answered without a key: 626 events in a minute, 72 with a swap | $0 to $60 a day. About $18,000 a day is left for all searchers together after bids | Done: `npm run mevshare`. Next, send bundles with the user's transaction first |
+| 1 | **Backruns with a refund to the user**, on Ethereum: MEV-Share (open), then MEV Blocker and Blink (with a key) | Users who choose a private RPC let searchers bid to trade *behind* them, and most of the bid goes back to the user. It is the legitimate way to hear of a trade before its block. The stream answered without a key: 626 events in a minute, 72 with a swap | $0 to $60 a day. About $18,000 a day is left for all searchers together after bids | Built: `MEVSHARE=1 npm start ethereum` ([how](#backruns-through-mev-share)), tried on local chains and local copies of recorded blocks. Next, a dry run for a day, then small |
 | 2 | **Liquidations** through auctions (Chainlink SVR, Atlas) and small lending markets (Morpho) | Decided by the bid and the selling route, not by speed | $0 most days, $50 to $1,000 on a day the market falls | A bond of 0.1 ETH, and a dry run on recorded liquidations |
 | 3 | **This same arbitrage on rollups with a public sequencer feed** (Robinhood Chain, Arbitrum, Base) | The feed shows trades as the sequencer orders them, a block before public nodes do | $0 to $50 a day, with a server near the sequencer ($100 to $400 a month) | `npm run study` on a week of Robinhood Chain |
 | 4 | **Filling UniswapX orders** without inventory | After the exclusive window anybody may fill; the contract can take the liquidity from the pools inside the fill | $0 to $30 a day | Read the open orders and simulate fills |
@@ -441,7 +500,9 @@ Sandwich in block 141570182, ZEC -> 0xa2bcde57c51225f0ce909cf9b962442d091d7777
 - Cycles of more than three pools, or across chains.
 - Tokens that tax transfers, and pools that change their fee within the block of a trade: the rehearsal rejects them, the bot does not predict them.
 - Anything with transactions read from the public mempool. Most arbitrage money is taken by bots that watch trades before they are confirmed and place their own around them. That is the machinery of a sandwich, which this repository used to be, and it is left out on purpose.
-- Sending to MEV-Share. The stream of transactions whose senders asked to be backrun, and refunded, is listened to and measured ([MEV-Share, measured](#mev-share-measured)); no bundle is built or sent.
+- Anything in front of an announced transaction. Bundles for MEV-Share are built in one shape only, the sender's transaction first and the contract's trade behind it ([Backruns through MEV-Share](#backruns-through-mev-share)).
+- Hints for bundles of several transactions (95% of the MEV-Share stream), more than one backrun per block with the same key, and backruns in a token other than WETH when the hint names only the pool.
+- Sending anything to a real network on its own. The sending of bundles has run on local chains and on local copies of recorded blocks; no bundle has been sent to MEV-Share, and what share wins a place there is not known.
 
 ## License
 

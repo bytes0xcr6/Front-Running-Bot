@@ -33,10 +33,11 @@ const hex = (n) => "0x" + n.toString(16);
  *                  (Ethereum: Flashbots, Titan, BuilderNet) or "bsc" (48Club, BlockRazor, JetBldr)
  * @param identity  account that signs the requests to the relays (builders use it for rate limits
  *                  and refunds). Any key will do; it needs no funds. Defaults to the operator.
+ * @param mevshare  MEV-Share nodes to send backruns to (backrun.mjs); default: Flashbots'
  * @param post      (url, body, headers) => parsed JSON reply; replaceable in tests
  */
-export function operatorOf({ account, rpc, executor, sendRpc = rpc, relays = [], identity = account, post = postJson }) {
-  return { account, rpc, executor, sendRpc, relays, identity, post, chainId: null, nonce: null };
+export function operatorOf({ account, rpc, executor, sendRpc = rpc, relays = [], identity = account, mevshare, post = postJson }) {
+  return { account, rpc, executor, sendRpc, relays, identity, mevshare, post, chainId: null, nonce: null };
 }
 
 async function postJson(url, body, headers) {

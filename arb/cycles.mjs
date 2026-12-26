@@ -94,6 +94,17 @@ export function bestInputEstimate(cycle) {
   return (Math.sqrt(chain.n) - 1) / chain.m;
 }
 
+/**
+ * How deep a cycle is, in its first token: the whole cycle seen as one pool holds this
+ * much of it (for a single pool, its reserve of the token going in). Putting a tenth of
+ * it through moves the cycle's price by about a fifth.
+ */
+export function cycleDepth(cycle) {
+  startChain();
+  for (const { pool, zeroForOne } of cycle) extendChain(pool, zeroForOne);
+  return chain.m > 0 ? 1 / chain.m : 0;
+}
+
 // A cycle that returns less than this per unit put in, at the pools' current
 // prices and after fees, cannot win. The margin is there because the glance
 // below rounds differently from the estimate; it is a million times wider

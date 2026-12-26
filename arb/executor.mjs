@@ -60,6 +60,16 @@ export const executeData = (cycle, amountIn, minProfit) =>
 export const attemptData = (cycle, maxIn, minProfit) =>
   encodeFunctionData({ abi: artifact.abi, functionName: "attempt", args: [encodePath(cycle), maxIn, minProfit] });
 
+/**
+ * For a bundle placed right behind an announced transaction: the contract looks at every
+ * cycle (all starting with the same token), trades the one that offers most, up to its
+ * `maxIn`, and reverts if none offers `minProfit`, so that a builder leaves the bundle out.
+ * `tipShare` (0 to 1) of what is gained above `minProfit` goes to the block's builder in the
+ * chain's coin: only for cycles that start with the wrapped coin.
+ */
+export const backrunData = (cycles, maxIn, minProfit, tipShare = 0) =>
+  encodeFunctionData({ abi: artifact.abi, functionName: "backrun", args: [cycles.map(encodePath), maxIn, minProfit, BigInt(Math.round(tipShare * 1_000_000))] });
+
 /** What the contract would do with `attempt` right now: { amountIn, gain }, both in the first token. */
 export async function outlook(rpc, { executor, from, pretend }, cycle, maxIn, block = "latest") {
   const data = encodeFunctionData({ abi: artifact.abi, functionName: "outlook", args: [encodePath(cycle), maxIn] });

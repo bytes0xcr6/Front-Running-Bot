@@ -52,6 +52,9 @@ contract ArbExecutor {
     uint256 private constant INFINITY_EXTRA = 72; // for an Infinity hop: vault 20, hooks 20, parameters 32
     uint256 private constant V4_POOLS_SLOT = 6; // where the PoolManager keeps its pools
     uint256 private constant FEE_UNITS = 1_000_000;
+    /// Gas a transaction spends around what `backrun` can measure of itself: its base cost and
+    /// its data before, paying the builder and the owner after.
+    uint256 private constant GAS_AROUND = 100_000;
     uint160 private constant MIN_PRICE = 4295128739 + 1;
     uint160 private constant MAX_PRICE = 1461446703485210103287273052203988822378723970342 - 1;
 
@@ -121,7 +124,7 @@ contract ArbExecutor {
     function execute(bytes calldata path, uint256 amountIn, uint256 minProfit) external returns (uint256 profit) {
         if (msg.sender != operator && msg.sender != owner) revert NotOperator();
         if (path.length < 2 * HOP || amountIn == 0) revert BadPath();
-        return _trade(path, amountIn, minProfit);
+        return _trade(path, amountIn, minProfit, 0, 0);
     }
 
     /// The same trade, decided here and now. Reads every pool of the path, works out
@@ -140,7 +143,63 @@ contract ArbExecutor {
         if (path.length < 2 * HOP || maxIn == 0) revert BadPath();
         (uint256 amountIn, uint256 gain) = _outlook(path, maxIn);
         if (amountIn == 0 || gain == 0 || gain < minProfit) return 0;
-        return _trade(path, amountIn, minProfit);
+        return _trade(path, amountIn, minProfit, 0, 0);
+    }
+
+    /// For a bundle that a block builder places right behind somebody's transaction, when
+    /// that transaction has been announced but what it leaves is not known for certain.
+    /// Looks at every path as `attempt` does, trades the one that offers most, and
+    /// REVERTS when none offers `minProfit`: a builder leaves out a bundle that reverts,
+    /// so that finding nothing costs nothing.
+    ///
+    /// @param paths paths that all start with the same token.
+    /// @param maxIn for each path, never borrow more than this.
+    /// @param minProfit what the gas will cost, in the first token: no trade for less.
+    /// @param tipShare part of what is gained above the gas, in millionths, paid to
+    ///        whoever builds the block, in the chain's coin. A builder ranks bundles by what
+    ///        they pay it, and this pays by what the trade really made. Only for paths
+    ///        whose first token is the wrapped coin: with any other, a share reverts.
+    ///        With a share, the gas is not only what the caller expected (`minProfit`) but
+    ///        what this very transaction has used, at the price it pays: a trade that
+    ///        makes less than that reverts, however much room the caller gave it.
+    ///        For those, send the coin itself with the call: whatever comes with it is
+    ///        passed on to the builder once the trade is made, and stays with the sender
+    ///        if it is not.
+    /// @return profit what the owner receives of the first token, the builder's share taken off.
+    function backrun(bytes[] calldata paths, uint256[] calldata maxIn, uint256 minProfit, uint256 tipShare)
+        external
+        payable
+        returns (uint256 profit)
+    {
+        uint256 gasAtStart = gasleft();
+        if (msg.sender != operator && msg.sender != owner) revert NotOperator();
+        if (paths.length == 0 || paths.length != maxIn.length || tipShare > FEE_UNITS) revert BadPath();
+        (uint256 best, uint256 bestIn, uint256 bestGain) = _best(paths, maxIn);
+        if (bestGain == 0 || bestGain < minProfit) revert Unprofitable(minProfit, bestGain);
+        profit = _trade(paths[best], bestIn, minProfit, tipShare, gasAtStart);
+        if (msg.value != 0) {
+            (bool ok,) = block.coinbase.call{value: msg.value}("");
+            if (!ok) revert TransferFailed();
+        }
+    }
+
+    /// Of paths that all start with the same token, the one that offers most right now, with
+    /// the amount to borrow and the gain expected; a gain of zero when none offers anything.
+    function _best(bytes[] calldata paths, uint256[] calldata maxIn)
+        private
+        view
+        returns (uint256 best, uint256 bestIn, uint256 bestGain)
+    {
+        address firstToken;
+        for (uint256 i = 0; i < paths.length; i++) {
+            bytes memory path = paths[i];
+            if (path.length < 2 * HOP) revert BadPath();
+            address token = _hop(path, 0).tokenIn;
+            if (i == 0) firstToken = token;
+            else if (token != firstToken) revert BadPath();
+            (uint256 amountIn, uint256 gain) = _outlook(path, maxIn[i]);
+            if (amountIn != 0 && gain > bestGain) (best, bestIn, bestGain) = (i, amountIn, gain);
+        }
     }
 
     /// What `attempt` would do right now with this `maxIn`: the amount it would borrow
@@ -152,7 +211,10 @@ contract ArbExecutor {
         return _outlook(path, maxIn);
     }
 
-    function _trade(bytes memory path, uint256 amountIn, uint256 minProfit) private returns (uint256 profit) {
+    function _trade(bytes memory path, uint256 amountIn, uint256 minProfit, uint256 tipShare, uint256 gasAtStart)
+        private
+        returns (uint256 profit)
+    {
         Hop memory first = _hop(path, 0);
         uint256 balanceBefore = _balance(first.tokenIn);
         _pathHash = keccak256(path);
@@ -172,6 +234,21 @@ contract ArbExecutor {
             revert Unprofitable(balanceBefore + minProfit, balanceAfter);
         }
         profit = balanceAfter - balanceBefore;
+        if (tipShare != 0) {
+            // The builder's part, in the coin itself: the first token is the wrapped coin. So what
+            // this transaction costs is known in it too, and the trade must cover that first.
+            uint256 cost = (gasAtStart - gasleft() + GAS_AROUND) * tx.gasprice;
+            if (cost < minProfit) cost = minProfit;
+            if (profit < cost) revert Unprofitable(cost, profit);
+            uint256 tip = _mulDiv(profit - cost, tipShare, FEE_UNITS);
+            if (tip != 0) {
+                IWrapped(first.tokenIn).withdraw(tip);
+                (bool ok,) = block.coinbase.call{value: tip}("");
+                if (!ok) revert TransferFailed();
+                profit -= tip;
+                balanceAfter -= tip;
+            }
+        }
         _send(first.tokenIn, owner, balanceAfter);
     }
 

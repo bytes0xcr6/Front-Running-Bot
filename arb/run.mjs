@@ -13,8 +13,22 @@
 // RELAY_KEY (key that signs requests to the builders; needs no funds), ARB_LOG (file for
 // one JSON line per opportunity), ARB_CAPTURE (file to record what the bot
 // sees, for npm run bench), SETTLE_MS (see chains.mjs).
+//
+// MEVSHARE=1 (Ethereum): also listens to MEV-Share and plans a trade right behind
+// each transaction it announces (backrun.mjs). In a dry run it says what it would
+// offer; with --live it sends the bundle, the announced transaction always first.
+// BACKRUN_SHARE (default 0.7) is the part of the profit above the gas offered for
+// the place, BACKRUN_MIN_USD (default 0.5) the least a known gap must be worth to
+// bid, BACKRUN_BLIND=0 leaves alone the hints that name only a pool, MEVSHARE_STREAM
+// and MEVSHARE_RELAY point at other nodes than Flashbots'. BACKRUN_KEY and
+// BACKRUN_EXECUTOR give the backruns an operator key and a contract of their own:
+// a key signs one transaction per block, so with the same key a backrun waiting
+// for its place and an ordinary trade cancel each other (whichever would land
+// second is simply never included).
 import { appendFileSync, readFileSync } from "node:fs";
+import { keccak256 } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
+import { awaitBackrun, backrunCall, offerBackrun, planBackrun } from "./backrun.mjs";
 import { Bot } from "./bot.mjs";
 import { CHAINS } from "./chains.mjs";
 import { ALL_TOPICS } from "./events.mjs";
@@ -22,6 +36,7 @@ import { Capture } from "./capture.mjs";
 import { rehearse } from "./executor.mjs";
 import { endpoints, fetchLogs, httpRpc, watchBlocks } from "./node.mjs";
 import { Learner } from "./learn.mjs";
+import { listen } from "./mevshare.mjs";
 import { LOOK_GAS_PER_POOL, operatorOf, sendTrade } from "./send.mjs";
 
 const args = process.argv.slice(2);
@@ -50,6 +65,15 @@ const learner =
 const watched = (trade, made, reactMs) => !live && learner?.learn(trade, { made, weight: 0.5, reactMs });
 // PRIVATE=0: send to the node like any transaction even where builders take private bundles.
 const relays = env.PRIVATE === "0" ? [] : env.RELAYS ? endpoints(env.RELAYS).map((url) => ({ url, style: env.RELAY_STYLE ?? chain.relays?.[0]?.style ?? "flashbots" })) : (chain.relays ?? []);
+// MEVSHARE=1: trade behind the transactions MEV-Share announces (Ethereum, or wherever these two point).
+const mevshare =
+  env.MEVSHARE === "1"
+    ? { stream: env.MEVSHARE_STREAM ?? chain.mevshare?.stream, relays: env.MEVSHARE_RELAY ? endpoints(env.MEVSHARE_RELAY) : chain.mevshare?.relays }
+    : null;
+if (mevshare && !(mevshare.stream && mevshare.relays?.length)) {
+  console.error(`MEVSHARE=1: MEV-Share is not on ${name}. It is on ethereum (or set MEVSHARE_STREAM and MEVSHARE_RELAY).`);
+  process.exit(1);
+}
 const httpUrls = endpoints(env.RPC_HTTP ?? chain.http); // several nodes: the next one takes over when one is busy
 const rpc = httpRpc(httpUrls);
 
@@ -77,6 +101,7 @@ if (live) {
     relays,
     // Builders identify senders by a signature; a key of its own keeps the operator's out of it.
     identity: env.RELAY_KEY ? privateKeyToAccount(env.RELAY_KEY) : key,
+    mevshare: mevshare?.relays,
   });
   if ((await rpc("eth_getCode", [account.executor, "latest"])).length <= 2) {
     console.error(`No contract at ${account.executor} on ${name}. Deploy it first: npm run arb:deploy ${name}`);
@@ -162,7 +187,7 @@ if (live) {
 }
 
 const FEE_SWEEP_MS = 30_000;
-let newest = 0;
+let newest = head;
 let blocksSeen = 0;
 
 // Opportunities being followed: how long does each one stay available?
@@ -177,6 +202,7 @@ async function onBlock(number, logs, arrivedAt) {
   }
   current = "0x" + number.toString(16);
   capture?.block(number, logs);
+  if (mevshare) announcedIn(number);
   const confirmed = await bot.onLogs(logs);
   for (const trade of confirmed) {
     const route = trade.cycle.map((h) => h.pool.address.slice(0, 8) + `(${kindOf(h.pool)})`).join(" > ");
@@ -259,6 +285,107 @@ async function send(trade, number) {
   }
 }
 
+// ---- MEV-Share: a trade right behind each announced transaction (backrun.mjs) ----
+// With a key and a contract of their own, backruns never wait for the ordinary trades nor void them.
+const ownKey = live && mevshare && Boolean(env.BACKRUN_KEY || env.BACKRUN_EXECUTOR);
+const backrunner = ownKey
+  ? operatorOf({ account: privateKeyToAccount(env.BACKRUN_KEY ?? env.PRIVATE_KEY), rpc, executor: (env.BACKRUN_EXECUTOR ?? env.EXECUTOR).toLowerCase(), identity: operator.identity, mevshare: mevshare.relays })
+  : operator;
+if (ownKey && (await rpc("eth_getCode", [backrunner.executor, "latest"])).length <= 2) {
+  console.error(`No contract at ${backrunner.executor} on ${name} (BACKRUN_EXECUTOR). Deploy it first: npm run arb:deploy ${name}`);
+  process.exit(1);
+}
+const backrunShare = Number(env.BACKRUN_SHARE ?? 0.7);
+const backrunMinUsd = Number(env.BACKRUN_MIN_USD ?? 0.5);
+const backruns = { hints: 0, sized: 0, blind: 0, offered: 0, made: 0 };
+const planned = new Map(); // hint -> the last block it was planned on (a hint is repeated while its transaction waits)
+const awaited = new Map(); // hint -> what we planned or offered behind it, until its transaction lands or it is too old
+
+async function onHint(event) {
+  backruns.hints++;
+  if (planned.get(event.hash) === newest) return;
+  planned.set(event.hash, newest);
+  const heardAt = Date.now();
+  let plan;
+  try {
+    plan = await planBackrun(bot, event);
+  } catch (error) {
+    return say("could not plan behind a hint:", error.shortMessage ?? error.message);
+  }
+  if (!plan || (plan.sight === "pool" && env.BACKRUN_BLIND === "0")) return;
+  const call = backrunCall(plan, bot.engine, { share: backrunShare });
+  if (!call) return;
+  const { expected } = call;
+  if (expected && expected.keepUsd + expected.tipUsd < backrunMinUsd) return;
+  backruns[plan.sight === "pool" ? "blind" : "sized"]++;
+  const route = plan.cycles[0].map((h) => h.pool.address.slice(0, 8) + `(${kindOf(h.pool)})`).join(" > ");
+  const percent = Math.round(backrunShare * 100);
+  const what = expected
+    ? `a gap of $${expected.gainUsd.toFixed(2)} (gas $${expected.gasUsd.toFixed(2)}): ${percent}% offered, $${expected.tipUsd.toFixed(2)}, keeping $${expected.keepUsd.toFixed(2)}`
+    : `only its pool is known: ${plan.cycles.length} cycles for the contract to choose from, ${percent}% of what it makes offered`;
+  const entry = { hint: event.hash, sight: plan.sight, base: symbol(plan.base), cycles: plan.cycles.length, pools: plan.cycles[0].map((h) => h.pool.address), block: newest, planMs: Date.now() - heardAt, share: backrunShare };
+  if (expected) Object.assign(entry, { gainUsd: +expected.gainUsd.toFixed(4), gasUsd: +expected.gasUsd.toFixed(4), tipUsd: +expected.tipUsd.toFixed(4), keepUsd: +expected.keepUsd.toFixed(4) });
+  // Hints that name only a pool come by the dozen a minute: they are counted, not printed.
+  if (expected || live) say(`hint ${event.hash.slice(0, 10)} ${route}: ${what}`);
+  record({ event: "backrun-plan", ...entry });
+  const waiting = { ...entry, until: newest + 25, ours: null };
+  awaited.set(event.hash, waiting);
+  if (!live) return;
+  // One key signs one transaction per block: while an ordinary trade is on its way, a backrun with the same key would void it.
+  if (!ownKey && busy) return say(`hint ${event.hash.slice(0, 10)}: not offered, the operator's key is busy with another trade (see BACKRUN_KEY)`);
+  // A builder drops, without a word, a transaction its sender cannot pay for: all the gas it may
+  // use at the most it may pay (twice today's price), and what goes along for the builder.
+  const need = call.gas * bot.engine.gasPrice * 2n + call.value;
+  if (need > 0n) {
+    const holds = await rpc("eth_getBalance", [backrunner.account.address, "latest"]).then(BigInt, () => null);
+    if (holds !== null && holds < need) {
+      const coin = (wei) => (Number(wei) / 1e18).toFixed(5);
+      return say(`hint ${event.hash.slice(0, 10)}: not offered, the operator holds ${coin(holds)} of the coin and this bundle needs ${coin(need)}${call.value > 0n ? `, ${coin(call.value)} of it for the builder` : ""}`);
+    }
+  }
+  try {
+    waiting.offering = offerBackrun(backrunner, plan, call, { gasPrice: bot.engine.gasPrice, block: newest });
+    const offer = await waiting.offering;
+    backruns.offered++;
+    waiting.ours = offer.hash;
+    const sent = await awaitBackrun(backrunner, offer, { waitMs: Math.max(100, chain.blockSeconds * 500), tries: Math.ceil(8 + 6 / chain.blockSeconds) });
+    if (sent.ok) backruns.made++;
+    const outcome = sent.ok ? `SUCCEEDED in block ${sent.block}, place ${sent.index}` : sent.missed ? "not included (it cost nothing)" : `reverted in block ${sent.block}`;
+    say(`hint ${event.hash.slice(0, 10)} bundle ${offer.hash.slice(0, 10)}: ${outcome}`);
+    record({ event: "backrun-sent", hint: event.hash, hash: offer.hash, ok: sent.ok, missed: sent.missed, block: sent.block, index: sent.index, gasUsed: sent.gasUsed?.toString() });
+  } catch (error) {
+    say("backrun not sent:", error.shortMessage ?? error.message);
+  }
+}
+
+/**
+ * Which of the announced transactions we planned behind are in this block, where, and
+ * who is right behind them. A hint is the hash of its transaction's hash, so every
+ * transaction of the block can be checked against the hints.
+ */
+async function announcedIn(number) {
+  for (const [id, waiting] of awaited) if (waiting.until < number) awaited.delete(id);
+  for (const [id, block] of planned) if (block < number - 30) planned.delete(id);
+  if (awaited.size === 0) return;
+  let block;
+  try {
+    block = await rpc("eth_getBlockByNumber", ["0x" + number.toString(16), false]);
+  } catch {
+    return;
+  }
+  for (const [index, hash] of (block?.transactions ?? []).entries()) {
+    const id = keccak256(hash);
+    const waiting = awaited.get(id);
+    if (!waiting) continue;
+    awaited.delete(id);
+    await waiting.offering?.catch(() => {}); // a bundle being sent this very moment: wait to know which is ours
+    const behind = block.transactions[index + 1] ?? null;
+    const oursBehind = waiting.ours !== null && behind === waiting.ours;
+    say(`announced ${hash.slice(0, 10)} is in #${number}, place ${index}, ${number - waiting.block} blocks after the plan; right behind it: ${oursBehind ? "ours" : (behind?.slice(0, 10) ?? "nothing")}`);
+    record({ event: "backrun-landed", hint: id, hash, block: number, index, blocksAfterPlan: number - waiting.block, behind, oursBehind, expectedUsd: waiting.gainUsd, sight: waiting.sight });
+  }
+}
+
 // Find the pools whose fee moves, wherever they are, and keep up with them.
 setInterval(() => bot.readFees(), FEE_SWEEP_MS).unref();
 
@@ -287,6 +414,7 @@ const summary = () => {
   const s = bot.stats;
   const late = verdicts.tooLate ? `, ${verdicts.tooLate} taken by someone faster` : "";
   say(`${blocksSeen} blocks, ${s.logs} events, ${bot.book.pools.size} pools, ${s.candidates} candidates, ${s.confirmed} confirmed, ${s.failed} refused by the node${late}`);
+  if (mevshare) say(`MEV-Share: ${backruns.hints} hints, ${backruns.sized} gaps planned from announced amounts, ${backruns.blind} from a pool alone${live ? `, ${backruns.offered} bundles offered, ${backruns.made} made` : ""}`);
   if (learner?.results) {
     const weighs = learner.explain().slice(0, 3).map(([what, weight]) => `${what} ${weight > 0 ? "+" : ""}${weight.toFixed(2)}`);
     say(learner.summary() + (learner.results >= 20 ? `. What weighs most: ${weighs.join(", ")}` : ""));
@@ -300,6 +428,15 @@ for (const signal of ["SIGINT", "SIGTERM"]) {
     capture?.save(env.ARB_CAPTURE);
     process.exit(0);
   });
+}
+
+if (mevshare) {
+  say(
+    live
+      ? `MEV-Share: bundles behind announced transactions go to ${mevshare.relays.join(", ")}, offering ${Math.round(backrunShare * 100)}% of what each makes above its gas${ownKey ? ", with a key and a contract of their own" : ""}`
+      : "MEV-Share: listening, and saying what would be offered behind each announced transaction (nothing is sent)",
+  );
+  listen(onHint, { url: mevshare.stream, onStatus: (status) => say("MEV-Share stream", status) });
 }
 
 watchBlocks({

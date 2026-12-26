@@ -2,7 +2,8 @@
 // and it answers with the trades it rehearsed successfully on the node.
 import { Book, usable } from "./book.mjs";
 import { Engine } from "./engine.mjs";
-import { describePools, loadTicks, MAX_WIDEN, readFees } from "./loader.mjs";
+import { decode, TOPIC } from "./events.mjs";
+import { describePools, loadTicks, MAX_WIDEN, REACH_TICKS, readFees } from "./loader.mjs";
 import { rehearse } from "./executor.mjs";
 
 const STRIKES_TO_BAN = 3;
@@ -23,6 +24,20 @@ export function benchTime(pool) {
 const TICKS_PER_BLOCK = 8; // V3 pools whose ticks are loaded in one go
 const TICKS_PAUSE_MS = 3000; // before asking again for the same pool
 const FEE_CHECK_MS = 60_000; // how often to read again the fee of a V3 pool whose fee has never moved
+
+/**
+ * The liquidity a V3 pool is left with when its price goes from one tick to another, by the
+ * ticks we know of it. Null when the way leaves what we know.
+ */
+function liquidityAlong(pool, fromTick, liquidity, toTick) {
+  const { ticks, spacing } = pool;
+  if (Math.min(fromTick, toTick) < ticks.first * spacing || Math.max(fromTick, toTick) > ticks.last * spacing) return null;
+  for (const tick of ticks.list) {
+    if (fromTick < tick && tick <= toTick) liquidity += ticks.at.get(tick).net;
+    else if (toTick < tick && tick <= fromTick) liquidity -= ticks.at.get(tick).net;
+  }
+  return liquidity;
+}
 
 export class Bot {
   /**
@@ -92,6 +107,88 @@ export class Bot {
     }
     this.stats.candidates += candidates.length;
     return results.map(([candidate, result]) => this.#judge(candidate, result)).filter(Boolean);
+  }
+
+  /**
+   * The trades there would be if these events came next: what a transaction that has
+   * been announced, but is not in a block yet, will leave behind it. Returns them best
+   * first, as the engine finds them, with nothing rehearsed: no node holds that market.
+   *
+   * The pools are put back exactly as the chain has them before this waits for anything
+   * or returns, so the bot never works a real block out from an announcement. Events of
+   * pools the bot does not know are left out (learn them first).
+   *
+   * @param logs  events as a node gives them ({ address, topics, data }); their order is kept
+   * @param bases only cycles that start with one of these tokens (default: all the chain's)
+   */
+  async whatIf(logs, { bases, rounds = 3 } = {}) {
+    const { book, engine } = this;
+    const block = "0x" + (this.block + 1).toString(16);
+    for (let round = 0; ; round++) {
+      // ---- From here to the end of the round's `finally` nothing waits. ----
+      const was = new Map(); // pool -> a copy of it as the chain has it
+      const changed = new Set();
+      const [realBases, realThirsty] = [engine.bases, engine.thirsty];
+      if (bases) engine.bases = bases;
+      engine.thirsty = new Set();
+      let found;
+      const wants = [];
+      try {
+        let index = 1_000_000; // well past any real event of the block
+        let lastSync = null;
+        for (const raw of logs) {
+          const event = raw?.topics?.[0] && (raw.data?.length ?? 0) > 2 ? decode(raw) : null;
+          const address = raw?.address?.toLowerCase();
+          const pool = event && book.pools.get(event.id ?? address);
+          if (!pool || pool.early || pool.ignored || (event.kind !== "sync" && event.kind !== "v2swap" && event.kind !== "v3swap")) {
+            lastSync = null;
+            continue;
+          }
+          if (!was.has(pool)) was.set(pool, { ...pool });
+          const apply = (log) => book.apply({ ...log, address, blockNumber: block, logIndex: index++ }) && changed.add(pool);
+          if (event.kind === "v2swap" && lastSync !== pool && !pool.v3) {
+            // A swap announced without the pair's Sync: the reserves it leaves are those it found, plus what went in, less what came out.
+            const word = (n) => n.toString(16).padStart(64, "0");
+            apply({ topics: [TOPIC.v2Sync], data: "0x" + word(pool.reserve0 + event.in0 - event.out0) + word(pool.reserve1 + event.in1 - event.out1) });
+          }
+          const from = event.kind === "v3swap" && pool.ticks ? { tick: pool.tick, liquidity: pool.liquidity } : null;
+          apply(raw);
+          // The liquidity the swap is said to end in must be what our ticks give on the way there. If
+          // it is not, somebody added or took liquidity that we have not seen (in front of the announced
+          // transaction, for one): beyond the interval the price ends in, nothing is known of that pool.
+          if (from && pool.tick === event.tick && liquidityAlong(pool, from.tick, from.liquidity, event.tick) !== event.liquidity) pool.ticks = undefined;
+          lastSync = event.kind === "sync" ? pool : null;
+        }
+        if (changed.size === 0) return [];
+        found = engine.evaluate(changed);
+        // Pools a trade could not get through for lack of their ticks, and where their price would be.
+        for (const pool of engine.thirsty) wants.push({ pool, tick: pool.tick, wider: pool.wantsWider });
+      } finally {
+        for (const [pool, copy] of was) Object.assign(pool, copy);
+        for (const { pool } of wants) if (!was.has(pool)) pool.wantsTicks = pool.wantsWider = false;
+        engine.bases = realBases;
+        engine.thirsty = realThirsty;
+      }
+      // ---- The pools are the chain's again. ----
+      if (round >= rounds) return found;
+      const toLoad = [];
+      for (const { pool, tick, wider } of wants) {
+        if (pool.noTicks) continue;
+        // Far enough to hold both where the price is and where the announced swap would leave it.
+        const needed = Math.ceil(Math.abs(tick - pool.tick) / REACH_TICKS) + 1;
+        const widen = Math.min(MAX_WIDEN, Math.max(needed, (pool.widen ?? 1) * (wider ? 2 : 1)));
+        if (pool.ticks && widen <= (pool.widen ?? 1)) continue; // it is already read that far
+        pool.widen = widen;
+        toLoad.push(pool);
+      }
+      if (toLoad.length === 0) return found;
+      try {
+        await loadTicks(this.rpc, toLoad, this.multicall);
+        this.stats.ticksLoaded = (this.stats.ticksLoaded ?? 0) + toLoad.length;
+      } catch {
+        return found; // the node refused: what is known will have to do
+      }
+    }
   }
 
   /**
