@@ -24,13 +24,16 @@ const trade = (netUsd, ...pools) => ({ key: pools.map((p) => p.address).join(">"
 const folder = mkdtempSync(join(tmpdir(), "arb-learn-"));
 after(() => rmSync(folder, { recursive: true, force: true }));
 
-test("knows nothing at first: an even chance, and it sends what would pay", () => {
-  const learner = new Learner({ random: dice() });
+test("knows nothing at first: it expects little, and sends only what pays even so", () => {
+  const learner = new Learner({ random: dice(), explore: 0 });
   const t = trade(1, pool("a"), pool("b"));
-  assert.equal(learner.chance(t), 0.5);
-  assert.equal(learner.decide(t, { lossUsd: 0.05, share: 0.3 }).send, true);
-  // Half a chance of 7 cents does not pay for half a chance of losing 10.
-  assert.equal(new Learner({ explore: 0 }).decide(trade(0.1, pool("a"), pool("b")), { lossUsd: 0.1, share: 0.3 }).send, false);
+  assert.ok(Math.abs(learner.chance(t) - 0.1) < 1e-12, "one chance in ten, until results say otherwise");
+  // One chance in ten of 70 cents is worth nine in ten of losing half a cent, not of losing ten.
+  assert.equal(learner.decide(t, { lossUsd: 0.005, share: 0.3 }).send, true);
+  assert.equal(learner.decide(t, { lossUsd: 0.1, share: 0.3 }).send, false);
+  // The tip is paid per unit of gas: a look that finds nothing still pays its part of it.
+  assert.equal(learner.decide(t, { lossUsd: 0.005, tipLost: 0.3, share: 0.3 }).send, false);
+  assert.equal(new Learner({ prior: 0.5 }).chance(t), 0.5);
 });
 
 test("learns which routes it wins and which it never gets to", () => {
@@ -110,7 +113,7 @@ test("does not send what is expected to lose, except now and then to check", () 
   let sent = 0;
   for (let i = 0; i < 1000; i++) if (learner.decide(lost, { lossUsd: 0.02, share: 0.3 }).send) sent++;
   assert.ok(sent > 20 && sent < 90, `sent ${sent} of 1000`);
-  const plan = new Learner({ explore: 0 }).decide(trade(0.01, pool("a"), pool("b")), { lossUsd: 0.02, share: 0.3 });
+  const plan = new Learner({ explore: 0, prior: 0.5 }).decide(trade(0.01, pool("a"), pool("b")), { lossUsd: 0.02, share: 0.3 });
   assert.equal(plan.send, false);
   assert.match(plan.why, /50% chance of \$0\.0070 against \$0\.0200 lost/);
   // Through block builders a miss costs nothing: there is nothing to weigh.

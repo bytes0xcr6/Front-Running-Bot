@@ -34,13 +34,15 @@ export class Learner {
   /**
    * @param file             where to keep what was learned (nothing is kept if omitted)
    * @param shares           the parts of the profit it may offer
+   * @param prior            the chance it gives a trade before it has learned anything. Low on purpose:
+   *                         measured from public nodes, about one gap in fifty is still there a block later
    * @param prefer           the share to start from, before anything is known
    * @param maxDailyLossUsd  stop sending when the last 24 hours have cost this much more than they earned
    * @param explore          the part of the trades it would skip that it tries anyway, to notice when things change
    * @param rate             how fast new results replace old beliefs
    * @param random, now      for tests
    */
-  constructor({ file, shares = [0.1, 0.3, 0.5, 0.7, 0.9], maxDailyLossUsd = 5, explore = 0.03, rate = 0.15, prefer, random = Math.random, now = Date.now } = {}) {
+  constructor({ file, shares = [0.1, 0.3, 0.5, 0.7, 0.9], maxDailyLossUsd = 5, explore = 0.03, rate = 0.15, prior = 0.1, prefer, random = Math.random, now = Date.now } = {}) {
     this.file = file;
     this.shares = shares;
     this.maxDailyLossUsd = maxDailyLossUsd;
@@ -48,7 +50,7 @@ export class Learner {
     this.rate = rate;
     this.random = random;
     this.now = now;
-    this.weights = FEATURES.map(() => 0);
+    this.weights = FEATURES.map((_, i) => (i === 0 ? Math.log(prior / (1 - prior)) : 0));
     this.routes = new Map(); // route -> [made, tried]
     this.pools = new Map(); // pool -> [made, tried]
     this.arms = shares.map(() => [1, 1]); // per share: [times it was enough + 1, times it was not + 1]
@@ -75,7 +77,7 @@ export class Learner {
     ];
   }
 
-  /** How likely the trade is to be made if it is sent now: between 0 and 1, 0.5 when nothing is known. */
+  /** How likely the trade is to be made if it is sent now: between 0 and 1 (`prior` when nothing is known). */
   chance(trade, context) {
     const x = this.#features(trade, context);
     return sigmoid(x.reduce((sum, value, i) => sum + value * this.weights[i], 0));
