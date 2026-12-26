@@ -119,7 +119,7 @@ export function census(capture, chain, positions, { minNetUsd = 0.005 } = {}) {
         const pool = book.apply(raw);
         if (pool) changed.add(pool);
         const event = decode(raw);
-        const known = book.pools.get(address);
+        const known = book.pools.get(event?.id ?? address); // a V4 pool is known by its id, not by who emitted the event
         if (event && (event.kind === "v2swap" || event.kind === "v3swap") && known?.token0) swaps.push({ pool: known, event });
       }
       for (const address of [...book.unknown]) {

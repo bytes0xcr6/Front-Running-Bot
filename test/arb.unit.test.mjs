@@ -7,6 +7,7 @@ import { bestTrade, cyclesThrough, simulate } from "../arb/cycles.mjs";
 import { Engine } from "../arb/engine.mjs";
 import { TOPIC } from "../arb/events.mjs";
 import { encodePath } from "../arb/executor.mjs";
+import { v4Fees, v4PoolId } from "../arb/loader.mjs";
 import { sqrtPriceAtTick, v2ImpliedFee, v2Out, v3Swap } from "../arb/math.mjs";
 
 const E18 = 10n ** 18n;
@@ -304,4 +305,65 @@ test("encodes the route the way the contract reads it: 44 bytes per swap", () =>
   const hop = (i) => path.slice(i * 88, (i + 1) * 88);
   assert.equal(hop(0), address(0xaa).slice(2) + W.slice(2) + "03" + (500).toString(16).padStart(6, "0"), "V3, token0 in, fee 0.05%");
   assert.equal(hop(1), address(0xbb).slice(2) + X.slice(2) + "00" + (3003).toString(16).padStart(6, "0"), "V2, token1 in, fee 0.3003%");
+});
+
+describe("Uniswap V4", () => {
+  const NONE = address(0);
+  const USDC = "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48";
+
+  test("a pool's id is the hash of what it is made of (checked against a real one)", () => {
+    // Ethereum's pool of ETH and USDC at 0.05%, as the PoolManager itself names it.
+    const id = v4PoolId({ currency0: NONE, currency1: USDC, fee: 500, spacing: 10, hooks: NONE });
+    assert.equal(id, "0x21c67e77068de97969ba93d4aab21826d33ca12bb9f565d8496e8fda8a82ca27");
+    assert.notEqual(v4PoolId({ currency0: NONE, currency1: USDC, fee: 500, spacing: 60, hooks: NONE }), id);
+  });
+
+  test("what a pool charges: its own fee plus the protocol's, which can differ each way", () => {
+    // The first storage word of a pool: price, tick, protocol fee (12 bits each way), the pool's fee.
+    const word = (own, zeroForOne, oneForZero) => (BigInt(own) << 208n) | (BigInt(oneForZero) << 196n) | (BigInt(zeroForOne) << 184n) | 12345n;
+    assert.deepEqual(v4Fees(word(500, 0, 0)), { fee: 500n, feeBack: 500n });
+    // As on Ethereum today: a quarter more on top. 500 + 125 - 500 x 125 / 1,000,000, rounded down.
+    assert.deepEqual(v4Fees(word(500, 125, 125)), { fee: 625n, feeBack: 625n });
+    assert.deepEqual(v4Fees(word(3000, 1000, 300)), { fee: 3997n, feeBack: 3300n });
+  });
+
+  test("encodes a V4 swap with what the PoolManager needs to find the pool: 67 bytes", () => {
+    const manager = address(0x44);
+    const hook = address(0x80);
+    const cycle = [
+      { pool: { address: "0x" + "ab".repeat(32), manager, token0: W, token1: X, v3: true, v4: true, native: true, keyFee: 3000n, spacing: 60, hooks: hook, fee: 3499n }, zeroForOne: false },
+      { pool: { address: address(0xbb), token0: W, token1: X, v3: false, fee: 3000n }, zeroForOne: true },
+    ];
+    const path = encodePath(cycle).slice(2);
+    assert.equal(path.length, (67 + 44) * 2);
+    // The PoolManager, the token going in, the kind (V4 = 4, the coin itself = 8), then fee, hook and tick spacing.
+    assert.equal(path.slice(0, 134), manager.slice(2) + X.slice(2) + "0c" + (3000).toString(16).padStart(6, "0") + hook.slice(2) + (60).toString(16).padStart(6, "0"));
+    assert.equal(path.slice(134), address(0xbb).slice(2) + W.slice(2) + "01" + (3000).toString(16).padStart(6, "0"));
+  });
+
+  test("a swap event carries the fee it was charged, and the book keeps one per direction", () => {
+    const manager = address(0x44);
+    const id = "0x" + "cd".repeat(32);
+    const book = new Book({ v4: manager });
+    const pool = book.add(id, { token0: W, token1: X, v3: true, v4: true, manager, fee: 500n, spacing: 10, block: 1, sqrtPrice: sqrtPriceAtTick(5), tick: 5, liquidity: 10n ** 18n });
+    const swap = (amount0, amount1, fee) => ({
+      address: manager,
+      topics: [TOPIC.v4Swap, id, pad(address(1))],
+      data: encodeAbiParameters(
+        [{ type: "int128" }, { type: "int128" }, { type: "uint160" }, { type: "uint128" }, { type: "int24" }, { type: "uint24" }],
+        [amount0, amount1, sqrtPriceAtTick(5), 10n ** 18n, 5, fee],
+      ),
+      logIndex: "0x1",
+      blockNumber: "0x2",
+    });
+    // The trader paid token0 (negative for them): the fee is the one for that direction.
+    book.apply(swap(-1000n, 990n, 625));
+    assert.deepEqual([pool.fee, pool.feeBack], [625n, 500n]);
+    book.apply({ ...swap(990n, -1000n, 800), logIndex: "0x2" });
+    assert.deepEqual([pool.fee, pool.feeBack], [625n, 800n]);
+    // And each direction is priced with its own.
+    const there = v3Swap(pool, true, 10n ** 12n).out;
+    const back = v3Swap(pool, false, 10n ** 12n).out;
+    assert.ok(there > back, `${there} against ${back}`);
+  });
 });

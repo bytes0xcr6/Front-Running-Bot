@@ -12,7 +12,7 @@ import { loadCapture, replay } from "../arb/capture.mjs";
 const path = process.argv[2] ?? new URL("../test/fixtures/base.capture.json.gz", import.meta.url).pathname;
 const rounds = Number(process.argv[3] ?? 5);
 const capture = loadCapture(path);
-const chain = CHAINS[capture.chain];
+const chain = process.env.V4 === "0" ? { ...CHAINS[capture.chain], v4: undefined } : CHAINS[capture.chain];
 
 export function run() {
   const times = [];

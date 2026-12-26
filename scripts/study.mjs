@@ -26,7 +26,8 @@ if (!path) {
 const minNetUsd = Number(option("--min", 0.005));
 const maxReceipts = Number(option("--receipts", 200));
 const capture = loadCapture(path);
-const chain = CHAINS[capture.chain];
+// V4=0: as if the chain had no Uniswap V4 (to see what reading it adds).
+const chain = process.env.V4 === "0" ? { ...CHAINS[capture.chain], v4: undefined } : CHAINS[capture.chain];
 const rpc = httpRpc(endpoints(process.env.RPC_HTTP ?? chain.http));
 const hex = (n) => "0x" + n.toString(16);
 
