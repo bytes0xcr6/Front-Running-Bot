@@ -411,6 +411,20 @@ Sending is built ([Backruns through MEV-Share](#backruns-through-mev-share)) and
 - **Without amounts it does much less.** The same six with a hint that names only the pool (`--blind`): one trade, on the $13.24 gap ($4.19 to the owner, $9.24 to the builder). Three had no route that starts with WETH and stopped at the look. Two were sized by the contract across a thin V3 pool and ran out of gas. None of the five would have been included, so none would have cost anything.
 - **The hints were rebuilt from the receipts** (the first recording did not keep them), with everything a hint can carry. Real hints carry less: a third of the swaps announced in that recording (774 of 2,248) gave no amounts, and some hide part of the event.
 
+**A second hour, with the hints as the stream gave them.** 59 minutes later the same night: 36,345 hints, 1,450 single transactions that landed, nine of which opened a gap, $14.83 in all. The eight largest:
+
+| The census said | The hint gave | The bot expected | The owner received | Paid to the builder | Gas | On the chain |
+| ---: | --- | ---: | ---: | ---: | ---: | --- |
+| $12.86 | amounts | nothing to plan | | | | Sandwiched |
+| $0.95 | amounts | $0.99 | $0.35 | $0.64 | $0.06 | Closed right behind it |
+| $0.49 | amounts | $0.52 | $0.21 | $0.32 | $0.06 | Closed right behind it |
+| $0.26, $0.16, $0.04, $0.02 | the pool only | | reverted at the look, not included | | | Two closed right behind, two later |
+| $0.04 | amounts | not offered: it would not cover the gas | | | | Sandwiched |
+
+- **The two it could plan, it collected**: what it expected to within a cent, on routes that start with WETH, so the builder was paid inside the contract by what the trade made.
+- **The $12.86 was not there to plan**: from the hint, which shows the transaction as it would run alone, the bot found no trade worth its gas. On the chain a bot had traded in front of that sender, and the gap was of its making.
+- **Somebody was already right behind** five of the nine: these places are bid for. And this hour brought $1.92 of gaps that a backrun could have bid for, against $77 in the first recording: one hour says little about the next.
+
 Not tried: a real bundle. What share wins a place, how often the gap is still as the hint said when the block is built, and whether builders take bundles from a new searcher are things only sending can tell. Start with a dry run for a day, then small.
 
 ### Against the bots that win
