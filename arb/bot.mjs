@@ -2,11 +2,13 @@
 // and it answers with the trades it rehearsed successfully on the node.
 import { Book, usable } from "./book.mjs";
 import { Engine } from "./engine.mjs";
-import { describePools } from "./loader.mjs";
+import { describePools, loadTicks } from "./loader.mjs";
 import { rehearse } from "./executor.mjs";
 
 const STRIKES_TO_BAN = 3;
 const BAN_MS = 10 * 60_000;
+const TICKS_PER_BLOCK = 8; // V3 pools whose ticks are loaded in one go
+const TICKS_PAUSE_MS = 3000; // before asking again for the same pool
 
 export class Bot {
   /**
@@ -37,19 +39,56 @@ export class Bot {
       const pool = this.book.apply(log);
       if (pool) changed.add(pool);
     }
-    if (this.book.unknown.size > 0) {
-      const addresses = [...this.book.unknown];
-      const described = await describePools(this.rpc, addresses, this.multicall);
-      for (const address of addresses) {
-        const pool = this.book.add(address, described.get(address));
-        if (pool && usable(pool)) changed.add(pool);
-      }
-    }
+    for (const pool of await this.learn([...this.book.unknown])) changed.add(pool);
     this.#unbench();
-    const candidates = this.engine.evaluate(changed);
+    let candidates = this.engine.evaluate(changed);
+    if (await this.#loadTicks()) candidates = this.engine.evaluate(changed);
     this.stats.candidates += candidates.length;
     const confirmed = await Promise.all(candidates.slice(0, this.maxRehearsals).map((c) => this.confirm(c)));
     return confirmed.filter(Boolean);
+  }
+
+  /**
+   * Loads the ticks of the V3 pools that a promising trade could not get
+   * through (a few at a time: it costs two requests). Returns true if any was
+   * loaded, so the trades can be worked out again with them.
+   */
+  async #loadTicks() {
+    const now = Date.now();
+    const pools = [];
+    for (const pool of this.engine.thirsty) {
+      pool.wantsTicks = false;
+      const word = Math.floor(Math.floor(pool.tick / pool.spacing) / 256);
+      if (pool.noTicks || now - (pool.ticksAskedAt ?? 0) < TICKS_PAUSE_MS) continue;
+      if (pool.ticks && pool.ticks.word === word) continue; // the price is still inside what we loaded: the trade was simply too big
+      if (pools.length < TICKS_PER_BLOCK) pools.push(pool);
+    }
+    this.engine.thirsty.clear();
+    if (pools.length === 0) return false;
+    for (const pool of pools) pool.ticksAskedAt = now;
+    try {
+      await loadTicks(this.rpc, pools, this.multicall);
+      this.stats.ticksLoaded = (this.stats.ticksLoaded ?? 0) + pools.length;
+      return true;
+    } catch {
+      return false; // the node refused: trade those pools inside their current interval for now
+    }
+  }
+
+  /**
+   * Reads from the chain what these addresses are and adds them to the book.
+   * Returns the ones that turned out to be pools ready to trade.
+   */
+  async learn(addresses) {
+    if (addresses.length === 0) return [];
+    const described = await describePools(this.rpc, addresses, this.multicall);
+    const ready = [];
+    for (const address of addresses) {
+      this.onPool?.(address, described.get(address));
+      const pool = this.book.add(address, described.get(address));
+      if (pool && usable(pool)) ready.push(pool);
+    }
+    return ready;
   }
 
   /**
@@ -95,6 +134,7 @@ export class Bot {
       const { pool } = this.benched.shift();
       pool.banned = false;
       pool.strikes = 0;
+      if (!pool.v3) pool.fee = null; // its fee may have changed: learn it again from its next swap
     }
   }
 }

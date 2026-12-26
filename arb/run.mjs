@@ -14,6 +14,7 @@ import { privateKeyToAccount } from "viem/accounts";
 import { Bot } from "./bot.mjs";
 import { CHAINS } from "./chains.mjs";
 import { ALL_TOPICS } from "./events.mjs";
+import { Capture } from "./capture.mjs";
 import { executeData, rehearse } from "./executor.mjs";
 import { fetchLogs, httpRpc, watchBlocks } from "./node.mjs";
 
@@ -54,11 +55,19 @@ if (live) {
 }
 
 const bot = new Bot(rpc, chain, account, { minNetUsd });
+// Why a trade the bot liked was turned down by the node. In a dry run, also ask
+// whether it would have worked on the block the bot was looking at: "ok" means
+// someone else took it first, anything else means the bot misjudged the pools.
+let current = "latest";
+const verdicts = { tooLate: 0, misjudged: 0 };
 bot.onReject = (c, why) => {
-  record({ event: "rejected", why, expectedNetUsd: +c.netUsd.toFixed(4), hops: c.cycle.length, pools: c.cycle.map((h) => h.pool.address) });
-  if (env.DEBUG) {
-    say(`rejected ($${c.netUsd.toFixed(3)} expected): ${why} | ${c.cycle.map((h) => `${h.pool.address}${h.pool.v3 ? " v3" : " v2"} fee ${h.pool.fee}`).join(" > ")}`);
-  }
+  const entry = { event: "rejected", why, expectedNetUsd: +c.netUsd.toFixed(4), hops: c.cycle.length, pools: c.cycle.map((h) => h.pool.address) };
+  if (env.DEBUG) say(`rejected ($${c.netUsd.toFixed(3)} expected): ${why}`);
+  if (live || why.startsWith("pays")) return record(entry);
+  rehearse(rpc, account, c.cycle, c.amountIn, { withGas: false, block: current }).then((then) => {
+    verdicts[then.error ? "misjudged" : "tooLate"]++;
+    record({ ...entry, onOurBlock: then.error ?? "ok" });
+  });
 };
 const say = (...parts) => console.log(`[${new Date().toISOString().slice(11, 23)}] ${name}`, ...parts);
 const symbol = (token) => chain.bases[token]?.symbol ?? token.slice(0, 8);
@@ -73,6 +82,10 @@ async function refreshGasPrice() {
 }
 await refreshGasPrice();
 setInterval(refreshGasPrice, 10_000).unref();
+
+// ARB_CAPTURE=file records everything the bot sees, to replay it later (npm run bench).
+const capture = env.ARB_CAPTURE ? new Capture(name, bot.engine.gasPrice) : null;
+if (capture) bot.onPool = (address, meta) => capture.pool(address, meta);
 
 // Learn the pools that traded recently, so the bot does not start blind.
 const head = Number(await rpc("eth_blockNumber"));
@@ -95,6 +108,8 @@ let busy = false; // live: one transaction at a time
 
 async function onBlock(number, logs) {
   const seenAt = Date.now();
+  current = "0x" + number.toString(16);
+  capture?.block(number, logs);
   const confirmed = await bot.onLogs(logs);
   for (const trade of confirmed) {
     const route = trade.cycle.map((h) => h.pool.address.slice(0, 8) + (h.pool.v3 ? "(v3)" : "(v2)")).join(" > ");
@@ -171,13 +186,15 @@ if (!live) {
 
 const summary = () => {
   const s = bot.stats;
-  say(`${s.blocks} blocks, ${s.logs} events, ${bot.book.pools.size} pools, ${s.candidates} candidates, ${s.confirmed} confirmed, ${s.failed} failed rehearsals`);
+  const lost = live ? "" : ` (${verdicts.tooLate} taken by someone faster, ${verdicts.misjudged} misjudged)`;
+  say(`${s.blocks} blocks, ${s.logs} events, ${bot.book.pools.size} pools, ${s.candidates} candidates, ${s.confirmed} confirmed, ${s.failed} failed rehearsals${lost}`);
 };
 setInterval(summary, 60_000).unref();
 for (const signal of ["SIGINT", "SIGTERM"]) {
   process.on(signal, () => {
     summary();
-    record({ event: "stats", ...bot.stats, pools: bot.book.pools.size, seconds: (Date.now() - started) / 1000 });
+    record({ event: "stats", ...bot.stats, ...verdicts, pools: bot.book.pools.size, seconds: (Date.now() - started) / 1000 });
+    capture?.save(env.ARB_CAPTURE);
     process.exit(0);
   });
 }

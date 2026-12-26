@@ -1,6 +1,6 @@
 // Talks to the ArbExecutor contract: builds the call, simulates it, sends it.
 import { readFileSync } from "node:fs";
-import { concatHex, decodeErrorResult, decodeFunctionResult, encodeFunctionData, numberToHex, padHex } from "viem";
+import { concatHex, decodeAbiParameters, decodeErrorResult, decodeFunctionResult, encodeFunctionData, numberToHex, padHex } from "viem";
 
 export const artifact = JSON.parse(readFileSync(new URL("./ArbExecutor.json", import.meta.url), "utf8"));
 
@@ -32,12 +32,14 @@ export function codeFor(owner) {
   return "0x" + code;
 }
 
+const ERROR_STRING = "0x08c379a0"; // Error(string), what require() reverts with
+
 const revertReason = (error) => {
   const data = error?.data ?? error?.cause?.data ?? error?.cause?.cause?.data;
   if (typeof data === "string" && data.length >= 10) {
     try {
-      const decoded = decodeErrorResult({ abi: artifact.abi, data });
-      return decoded.errorName;
+      if (data.startsWith(ERROR_STRING)) return decodeAbiParameters([{ type: "string" }], "0x" + data.slice(10))[0].slice(0, 80);
+      return decodeErrorResult({ abi: artifact.abi, data }).errorName;
     } catch {}
   }
   return (error?.shortMessage ?? error?.message ?? String(error)).split("\n")[0].slice(0, 160);
@@ -49,14 +51,15 @@ const revertReason = (error) => {
  *
  * `rpc(method, params)` is a JSON-RPC caller. With `pretend`, the node is told
  * to act as if the contract were deployed at `executor` (state override).
+ * `block` rehearses against an earlier block instead of the newest one.
  */
-export async function rehearse(rpc, { executor, from, pretend }, cycle, amountIn, { withGas = true } = {}) {
+export async function rehearse(rpc, { executor, from, pretend }, cycle, amountIn, { withGas = true, block = "latest" } = {}) {
   const call = { from, to: executor, data: executeData(cycle, amountIn, 0n) };
   const override = pretend ? [{ [executor]: { code: codeFor(from) } }] : [];
   try {
     const [result, gas] = await Promise.all([
-      rpc("eth_call", [call, "latest", ...override]),
-      withGas ? rpc("eth_estimateGas", [call, "latest", ...override]).catch(() => null) : null,
+      rpc("eth_call", [call, block, ...override]),
+      withGas ? rpc("eth_estimateGas", [call, block, ...override]).catch(() => null) : null,
     ]);
     const profit = decodeFunctionResult({ abi: artifact.abi, functionName: "execute", data: result });
     return { profit, gas: gas ? BigInt(gas) : null };

@@ -37,8 +37,12 @@ contract V3Helper {
         if (owed1 > 0) IToken(IPool(msg.sender).token1()).transfer(msg.sender, owed1);
     }
 
-    function uniswapV3SwapCallback(int256 delta0, int256 delta1, bytes calldata) external {
+    function uniswapV3SwapCallback(int256 delta0, int256 delta1, bytes calldata) public {
         if (delta0 > 0) IToken(IPool(msg.sender).token0()).transfer(msg.sender, uint256(delta0));
         if (delta1 > 0) IToken(IPool(msg.sender).token1()).transfer(msg.sender, uint256(delta1));
+    }
+
+    function pancakeV3SwapCallback(int256 delta0, int256 delta1, bytes calldata data) external {
+        uniswapV3SwapCallback(delta0, delta1, data);
     }
 }

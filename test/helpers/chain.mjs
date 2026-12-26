@@ -38,25 +38,47 @@ export const ABI = {
 
 let nextPort = 8600 + (process.pid % 300);
 
+/** Launches anvil and waits until it answers. Returns the process, or throws with what anvil said. */
+async function launch(args, url, patient) {
+  const child = spawn(foundryTool("anvil"), args, { stdio: ["ignore", "ignore", "pipe"] });
+  let complaint = "";
+  let exited = false;
+  child.stderr.on("data", (chunk) => (complaint += chunk));
+  child.on("exit", () => (exited = true));
+  // Short probes: a request sent while anvil is still starting can go unanswered.
+  const probe = { method: "POST", headers: { "content-type": "application/json" }, body: '{"jsonrpc":"2.0","id":1,"method":"eth_chainId","params":[]}' };
+  const deadline = Date.now() + (patient ? 25_000 : 10_000);
+  while (!exited && Date.now() < deadline) {
+    try {
+      const reply = await fetch(url, { ...probe, signal: AbortSignal.timeout(patient ? 3000 : 500) });
+      if (reply.ok) return child;
+    } catch {}
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  child.kill("SIGKILL");
+  throw new Error("anvil did not start: " + (complaint.trim().split("\n").slice(0, 4).join(" ") || "no answer"));
+}
+
 /** Starts anvil and returns helpers bound to it. Call stop() when done. */
 export async function startChain({ forkUrl, forkBlock } = {}) {
   const port = nextPort++;
   const args = ["--port", String(port), "--silent", "--block-base-fee-per-gas", "0", "--gas-price", "1000000000"];
-  if (forkUrl) args.push("--fork-url", forkUrl, "--no-rate-limit", "--chain-id", "31337");
+  // anvil paces its own requests to the node it copies from, which public nodes need.
+  if (forkUrl) args.push("--fork-url", forkUrl, "--chain-id", "31337", "--retries", "8", "--timeout", "20000");
   if (forkBlock) args.push("--fork-block-number", String(forkBlock));
-  const child = spawn(foundryTool("anvil"), args, { stdio: "ignore" });
   const url = `http://127.0.0.1:${port}`;
-  const transport = http(url, { timeout: 30_000 });
-  const client = createPublicClient({ chain: foundry, transport, pollingInterval: 20 });
-  for (let i = 0; ; i++) {
+  let child;
+  // A public node may refuse the first requests of a copy (rate limits): try a few times.
+  for (let attempt = 1; !child; attempt++) {
     try {
-      await client.getBlockNumber();
-      break;
+      child = await launch(args, url, Boolean(forkUrl));
     } catch (error) {
-      if (i > 100) throw new Error("anvil did not start: " + error.message);
-      await new Promise((r) => setTimeout(r, 100));
+      if (!forkUrl || attempt === 4) throw error;
+      await new Promise((r) => setTimeout(r, 1500 * attempt));
     }
   }
+  const transport = http(url, { timeout: 30_000 });
+  const client = createPublicClient({ chain: foundry, transport, pollingInterval: 20 });
   const wallets = KEYS.map((key) => createWalletClient({ account: privateKeyToAccount(key), chain: foundry, transport }));
   const rpc = (method, params = []) => client.request({ method, params });
 
@@ -180,6 +202,14 @@ export async function market(chain) {
     return pool;
   };
 
+  /** Adds a position to a V3 pool, `below` and `above` ticks away from the tick the pool was created at. */
+  const v3Position = async (pool, below, above, liquidity) => {
+    const [, tick] = await chain.read(pool, ABI.pool, "slot0");
+    const spacing = await chain.read(pool, ABI.pool, "tickSpacing");
+    const middle = Math.round(tick / spacing) * spacing;
+    await chain.write(0, helper, c.v3Helper.abi, "mint", [pool, middle - below, middle + above, liquidity]);
+  };
+
   /** Swaps on a V3 pool, paying from the helper's balance. */
   const v3Swap = async (pool, tokenIn, amountIn) => {
     const token0 = (await chain.read(pool, ABI.pool, "token0")).toLowerCase();
@@ -190,7 +220,7 @@ export async function market(chain) {
   /** Deploys the executor: wallet 1 owns it, wallet 2 operates it. */
   const executor = () => chain.deploy(c.executor, [chain.addresses[1], chain.addresses[2]]);
 
-  return { multicall, v2Factories, v3Factory, helper, token, v2Pair, v2Swap, v3Pool, v3Swap, executor, contracts: c };
+  return { multicall, v2Factories, v3Factory, helper, token, v2Pair, v2Swap, v3Pool, v3Position, v3Swap, executor, contracts: c };
 }
 
 /** All pool events of the chain so far, grouped by block, oldest first. */

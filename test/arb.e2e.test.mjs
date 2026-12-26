@@ -108,6 +108,57 @@ describe("finds and executes arbitrage", () => {
     await assertExact(confirmed[0]);
   });
 
+  test("through a V3 pool whose liquidity changes along the way (crossing ticks)", async () => {
+    const X = await m.token("X");
+    const pair = await m.v2Pair(W, X, units(4000), units(4_000_000), 0); // deep, so the V3 pool does most of the moving
+    const pool = await m.v3Pool(W, X, units(1), units(1060), 3000, units(3000), 6000);
+    // Positions that begin and end near the price, so the trade meets several changes of liquidity.
+    await m.v3Position(pool, 120, 120, units(9000));
+    await m.v3Position(pool, 180, 180, units(2000));
+    await m.v3Position(pool, 600, 60, units(5000));
+    await m.v3Position(pool, -60, 480, units(7000));
+    await m.v3Position(pool, 240, -120, units(4000));
+    const start = await blockNumber(); // the bot starts here: it never saw those positions being created
+    await m.v2Swap(pair, W, units(0.01));
+    await m.v3Swap(pool, W, units(0.001));
+    const [, tickBefore] = await chain.read(pool, ABI.pool, "slot0");
+
+    const { bot, confirmed } = await scan(start);
+    assert.equal(confirmed.length, 1);
+    const known = bot.book.pools.get(pool).ticks;
+    assert.ok(known.list.length >= 10, "the bot read where the pool's liquidity changes");
+    await assertExact(confirmed[0]);
+    const [, tickAfter] = await chain.read(pool, ABI.pool, "slot0");
+    const crossed = known.list.filter((t) => (t > tickBefore) !== (t > tickAfter)).length;
+    assert.ok(crossed >= 3, `the trade crossed ${crossed} ticks and still matched to the last unit`);
+  });
+
+  test("keeps a V3 pool's ticks up to date as positions come and go", async () => {
+    const X = await m.token("X");
+    const pair = await m.v2Pair(W, X, units(400), units(400_000), 0);
+    const pool = await m.v3Pool(W, X, units(1), units(1060), 3000, units(3000), 6000);
+    const start = await blockNumber();
+    await m.v2Swap(pair, W, units(0.01));
+    await m.v3Swap(pool, W, units(0.001));
+    const { bot } = await scan(start); // loads the pool's ticks
+    assert.equal(bot.book.pools.get(pool).ticks.list.length, 2);
+
+    // Positions created after the bot loaded the pool reach it as events only.
+    const from = await blockNumber();
+    await m.v3Position(pool, 120, 120, units(9000));
+    await m.v3Position(pool, 600, 60, units(5000));
+    await m.v3Position(pool, -60, 480, units(7000));
+    await m.v2Swap(pair, W, units(0.01));
+    let confirmed = [];
+    for (const logs of await logsByBlock(chain, ALL_TOPICS, from + 1)) {
+      const found = await bot.onLogs(logs);
+      if (found.length) confirmed = found;
+    }
+    assert.equal(bot.book.pools.get(pool).ticks.list.length, 7, "three positions add five ticks (two share one)");
+    assert.equal(confirmed.length, 1);
+    await assertExact(confirmed[0]);
+  });
+
   test("between two V3 pools with different fees", async () => {
     const start = await blockNumber();
     const X = await m.token("X");

@@ -93,3 +93,90 @@ function describe(got, block) {
   }
   return null;
 }
+
+// ---- Ticks of V3 style pools ----
+
+const TICK_BITMAP = "0x5339c296"; // tickBitmap(int16)
+const TICKS = "0xf30dba93"; // ticks(int24): liquidityGross, liquidityNet, ...
+const WORDS_EACH_SIDE = 1; // bitmap words read around the current price (256 tick spacings each)
+const TICK_CALLS = 150; // calls per request, to stay under the reply size public nodes allow
+
+const int = (value) => BigInt.asUintN(256, BigInt(value)).toString(16).padStart(64, "0");
+
+async function aggregate(rpc, multicall, calls) {
+  const all = [{ target: multicall, allowFailure: false, callData: encodeFunctionData({ abi: multicallAbi, functionName: "getBlockNumber" }) }, ...calls];
+  const raw = await rpc("eth_call", [{ to: multicall, data: encodeFunctionData({ abi: multicallAbi, functionName: "aggregate3", args: [all] }) }, "latest"]);
+  const results = decodeFunctionResult({ abi: multicallAbi, functionName: "aggregate3", data: raw });
+  return { block: Number(BigInt(results[0].returnData)), results: results.slice(1) };
+}
+
+/**
+ * Reads where each pool's liquidity changes around its current price, and
+ * stores it as `pool.ticks`, which lets math.mjs follow a swap across those
+ * points instead of stopping at the first one:
+ *
+ *   { list: sorted ticks, at: Map tick -> { gross, net }, first, last: the
+ *     tick-spacing intervals covered, word: where the window is centred,
+ *     block, readUntil: the blocks between which it was read }
+ *
+ * A pool that does not answer like a Uniswap V3 pool is marked `noTicks`.
+ */
+export async function loadTicks(rpc, pools, multicall = MULTICALL) {
+  const windows = pools.map((pool) => {
+    const word = Math.floor(Math.floor(pool.tick / pool.spacing) / 256);
+    return { pool, word, words: Array.from({ length: 2 * WORDS_EACH_SIDE + 1 }, (_, i) => word - WORDS_EACH_SIDE + i) };
+  });
+  // First the bitmaps: which ticks are in use.
+  const bitmaps = await aggregate(
+    rpc,
+    multicall,
+    windows.flatMap(({ pool, words }) => words.map((w) => ({ target: pool.address, allowFailure: true, callData: TICK_BITMAP + int(w) }))),
+  );
+  const wanted = []; // [window, tick]
+  windows.forEach((window, i) => {
+    window.found = [];
+    window.words.forEach((w, j) => {
+      const result = bitmaps.results[i * window.words.length + j];
+      if (!result.success || result.returnData.length < 66) return (window.failed = true);
+      const bits = BigInt(result.returnData.slice(0, 66));
+      for (let bit = 0; bit < 256; bit++) {
+        if ((bits >> BigInt(bit)) & 1n) window.found.push((w * 256 + bit) * window.pool.spacing);
+      }
+    });
+    if (!window.failed) for (const tick of window.found) wanted.push([window, tick]);
+  });
+  // Then what happens to the liquidity at each of them.
+  let readUntil = bitmaps.block;
+  for (let from = 0; from < wanted.length; from += TICK_CALLS) {
+    const batch = wanted.slice(from, from + TICK_CALLS);
+    const { block, results } = await aggregate(
+      rpc,
+      multicall,
+      batch.map(([{ pool }, tick]) => ({ target: pool.address, allowFailure: true, callData: TICKS + int(tick) })),
+    );
+    readUntil = Math.max(readUntil, block);
+    batch.forEach(([window, tick], i) => {
+      const data = results[i].success ? results[i].returnData : "";
+      if (data.length < 130) return (window.failed = true);
+      (window.at ??= new Map()).set(tick, { gross: word(data, 0), net: BigInt.asIntN(128, word(data, 1)) });
+    });
+  }
+  for (const window of windows) {
+    const { pool, word: centre, words } = window;
+    if (window.failed) {
+      pool.noTicks = true;
+      continue;
+    }
+    // A position that changed while we were reading may or may not be included: do not trust this reading.
+    if (pool.positionsBlock > bitmaps.block) continue;
+    pool.ticks = {
+      list: window.found, // ascending: words and bits were read in order
+      at: window.at ?? new Map(),
+      first: words[0] * 256,
+      last: words.at(-1) * 256 + 255,
+      word: centre,
+      block: bitmaps.block,
+      readUntil,
+    };
+  }
+}

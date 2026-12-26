@@ -76,17 +76,19 @@ export function simulate(cycle, amountIn) {
 
 /**
  * The best trade for a cycle with exact math: { amountIn, profit } or null.
- * Starts from the estimate and, if a V3 pool would be pushed out of its
- * current interval, shrinks the trade until it fits.
+ * Starts from the estimate. If a pool cannot take that much (we only know a
+ * V3 pool up to a point), shrinks the trade until it fits. If the trade can
+ * cross ticks, where the estimate stops being exact, searches around it.
  */
 export function bestTrade(cycle) {
   const estimate = bestInputEstimate(cycle);
   if (!(estimate >= 1) || !Number.isFinite(estimate)) return null;
   let amountIn = BigInt(Math.floor(estimate));
   let out = simulate(cycle, amountIn);
+  let tooBig = null;
   if (out === null) {
-    // Too big for some pool: halve until it fits, then climb back as far as it goes.
-    let tooBig = amountIn;
+    // Halve until it fits, then climb back as far as it goes.
+    tooBig = amountIn;
     for (let i = 0; i < 40 && out === null; i++) {
       amountIn /= 2n;
       if (amountIn === 0n) return null;
@@ -101,6 +103,22 @@ export function bestTrade(cycle) {
       else [amountIn, out] = [middle, tried];
     }
   }
-  const profit = out - amountIn;
+  let profit = out - amountIn;
+  if (cycle.some(({ pool }) => pool.ticks)) {
+    // Profit rises and then falls as the trade grows: close in on the top.
+    let low = 1n;
+    let high = tooBig === null ? amountIn * 4n : amountIn;
+    while (tooBig === null && simulate(cycle, high) === null) high = (high + amountIn) / 2n;
+    const profitAt = (x) => {
+      const got = simulate(cycle, x);
+      if (got !== null && got - x > profit) [amountIn, profit] = [x, got - x];
+      return got === null ? -x : got - x;
+    };
+    for (let i = 0; i < 28 && high - low > high >> 12n; i++) {
+      const third = (high - low) / 3n;
+      if (profitAt(low + third) < profitAt(high - third)) low += third;
+      else high -= third;
+    }
+  }
   return profit > 0n ? { amountIn, profit } : null;
 }

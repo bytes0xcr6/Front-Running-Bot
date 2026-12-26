@@ -41,7 +41,14 @@ export function decode(log) {
       case "sync":
         return { kind, reserve0: word(d, 0), reserve1: word(d, 1) };
       case "v2swap":
-        return { kind, in0: word(d, 0), in1: word(d, 1), out0: word(d, 2), out1: word(d, 3) };
+        return {
+          kind,
+          in0: word(d, 0),
+          in1: word(d, 1),
+          out0: word(d, 2),
+          out1: word(d, 3),
+          feeLeavesPool: log.topics[0] === TOPIC.solidlySwap,
+        };
       case "v3swap":
         return {
           kind,

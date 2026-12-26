@@ -10,7 +10,9 @@
     "arb:deploy": "node --env-file-if-exists=.env scripts/deploy.mjs",
     "build:contract": "node scripts/build-contract.mjs",
     "check:chains": "node scripts/check-chains.mjs",
-    "test": "node --test"
+    "test": "node --test",
+    "test:fork": "FORK=all node --test test/arb.fork.test.mjs",
+    "bench": "node scripts/bench.mjs"
   },
   "engines": {
     "node": ">=22.9"

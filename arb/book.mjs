@@ -1,7 +1,7 @@
 // The bot's picture of every pool it has seen: who trades what, and at which
 // price. Built only from the pools' own events, so it needs no polling.
 import { decode } from "./events.mjs";
-import { v2ImpliedFee, v3Bounds } from "./math.mjs";
+import { lastAtOrBelow, v2ImpliedFee } from "./math.mjs";
 
 const pairKey = (a, b) => (a < b ? a + b : b + a);
 
@@ -90,16 +90,14 @@ export class Book {
 
       case "v2swap": {
         // A V2 pair emits Sync and then Swap. Together they tell the reserves
-        // before the swap, and so the highest fee the pair can be charging.
+        // around the swap, and so the highest fee the pair can be charging.
         if (pool.v3 || pool.syncIndex !== event.index - 1) return false;
         const oneWay = event.in0 > 0n !== event.in1 > 0n;
         if (!oneWay) return false;
-        const before0 = pool.reserve0 - event.in0 + event.out0;
-        const before1 = pool.reserve1 - event.in1 + event.out1;
         const fee =
           event.in0 > 0n
-            ? v2ImpliedFee(event.in0, event.out1, before0, before1)
-            : v2ImpliedFee(event.in1, event.out0, before1, before0);
+            ? v2ImpliedFee(event.in0, event.out1, pool.reserve0, pool.reserve1, event.feeLeavesPool)
+            : v2ImpliedFee(event.in1, event.out0, pool.reserve1, pool.reserve0, event.feeLeavesPool);
         if (fee === null || (pool.fee != null && fee >= pool.fee)) return false; // the Sync already reported the price
         pool.fee = fee; // a new or lower fee changes what the pair is worth to us
         return true;
@@ -116,6 +114,8 @@ export class Book {
       case "mint":
       case "burn":
         if (!pool.v3 || pool.tick === undefined) return false;
+        pool.positionsBlock = event.block;
+        if (pool.ticks) movePosition(pool, event);
         if (event.lower > pool.tick || pool.tick >= event.upper) return false;
         pool.liquidity += event.kind === "mint" ? event.amount : -event.amount;
         if (pool.liquidity < 0n) pool.liquidity = 0n;
@@ -126,12 +126,42 @@ export class Book {
   }
 }
 
+/**
+ * Keeps a pool's loaded ticks (see loader.mjs) in step with a position being
+ * added or removed: liquidity starts counting at the position's lower tick
+ * and stops at its upper tick.
+ */
+function movePosition(pool, event) {
+  const { ticks, spacing } = pool;
+  if (event.block <= ticks.block) return; // already part of what we loaded
+  if (event.block <= ticks.readUntil) {
+    pool.ticks = undefined; // changed while we were reading it: load it again when needed
+    return;
+  }
+  const amount = event.kind === "mint" ? event.amount : -event.amount;
+  for (const [tick, sign] of [[event.lower, 1n], [event.upper, -1n]]) {
+    const interval = Math.floor(tick / spacing);
+    if (interval < ticks.first || interval > ticks.last) continue;
+    let entry = ticks.at.get(tick);
+    const i = lastAtOrBelow(ticks.list, tick);
+    if (!entry) {
+      ticks.at.set(tick, (entry = { gross: 0n, net: 0n }));
+      ticks.list.splice(i + 1, 0, tick);
+    }
+    entry.gross += amount;
+    entry.net += sign * amount;
+    if (entry.gross <= 0n) {
+      ticks.at.delete(tick);
+      ticks.list.splice(lastAtOrBelow(ticks.list, tick), 1);
+    }
+  }
+}
+
 function setV3Floats(pool) {
   const sqrt = Number(pool.sqrtPrice) / 2 ** 96;
   const liquidity = Number(pool.liquidity);
   pool.float0 = liquidity / sqrt;
   pool.float1 = liquidity * sqrt;
-  pool.bounds = v3Bounds(pool);
 }
 
 /** Sets a V3 pool's state read from the chain (slot0 and liquidity). */

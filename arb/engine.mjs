@@ -19,6 +19,7 @@ export class Engine {
     this.bases = Object.keys(chain.bases);
     this.minNetUsd = minNetUsd;
     this.gasPrice = 0n; // wei, set by the runner
+    this.thirsty = new Set(); // V3 pools whose ticks would let us trade further
     // Dollar price of one whole token, for every base token. Stablecoins are 1.
     this.prices = new Map(this.bases.map((token) => [token, chain.bases[token].stable ? 1 : null]));
     if (chain.nativeUsdHint) this.prices.set(chain.native, chain.nativeUsdHint);
@@ -86,6 +87,9 @@ export class Engine {
           if (seen.has(key)) continue;
           seen.add(key);
           const trade = bestTrade(cycle);
+          for (const { pool: hop } of cycle) {
+            if (hop.wantsTicks) this.thirsty.add(hop); // a paying trade ran out of what we know of this pool
+          }
           if (!trade) continue;
           const profitUsd = this.usd(base, trade.profit);
           const gasUsd = this.gasUsd(cycle);

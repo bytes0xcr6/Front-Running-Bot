@@ -20,12 +20,20 @@ const FEE_MARGIN = 2n; // millionths added on top, to stay on the safe side of r
 /**
  * The fee a V2 style pool must be charging, at most, given one of its swaps:
  * the pool would have rejected the swap if its fee were higher. Reserves are
- * the ones before the swap. Returns millionths, or null when the swap is too
- * small or too odd to tell.
+ * the ones the pool reported right after the swap. Returns millionths, or
+ * null when the swap is too small or too odd to tell.
+ *
+ * `feeLeavesPool` is for Solidly style pairs (Aerodrome, Velodrome), which
+ * send the fee away instead of keeping it in the reserves.
  */
-export function v2ImpliedFee(amountIn, amountOut, reserveInBefore, reserveOutBefore) {
-  if (amountIn < FEE_SAMPLE_MIN || amountOut < FEE_SAMPLE_MIN || amountOut >= reserveOutBefore) return null;
-  const kept = (amountOut * reserveInBefore * FEE_UNITS) / (amountIn * (reserveOutBefore - amountOut));
+export function v2ImpliedFee(amountIn, amountOut, reserveInAfter, reserveOutAfter, feeLeavesPool = false) {
+  if (amountIn < FEE_SAMPLE_MIN || amountOut < FEE_SAMPLE_MIN) return null;
+  // The share of the input that must have counted towards the price, at least.
+  const kept = feeLeavesPool
+    ? (amountOut * reserveInAfter * FEE_UNITS) / (amountIn * (reserveOutAfter + amountOut))
+    : reserveInAfter > amountIn
+      ? (amountOut * (reserveInAfter - amountIn) * FEE_UNITS) / (amountIn * reserveOutAfter)
+      : FEE_UNITS + 1n;
   if (kept > FEE_UNITS) return null; // more came out than a fee-less pool allows: not a plain swap
   const fee = FEE_UNITS - kept + FEE_MARGIN;
   return fee < FEE_UNITS ? fee : null;
@@ -65,39 +73,97 @@ const amount0Delta = (lo, hi, liquidity, roundUp) =>
 const amount1Delta = (lo, hi, liquidity, roundUp) =>
   roundUp ? mulDivUp(liquidity, hi - lo, Q96) : (liquidity * (hi - lo)) / Q96;
 
-/**
- * The prices at the two ends of the pool's current tick-spacing interval.
- * Liquidity can only change at those ends, so inside it the math is exact.
- */
-export function v3Bounds(pool) {
-  const lower = Math.floor(pool.tick / pool.spacing) * pool.spacing;
-  return [sqrtPriceAtTick(lower), sqrtPriceAtTick(lower + pool.spacing)];
+// Square-root prices of the ticks swaps stop at, remembered: computing one takes ~20 multiplications.
+const sqrtPrices = new Map();
+function sqrtPriceAt(tick) {
+  let price = sqrtPrices.get(tick);
+  if (price === undefined) {
+    if (sqrtPrices.size > 200_000) sqrtPrices.clear();
+    sqrtPrices.set(tick, (price = sqrtPriceAtTick(tick)));
+  }
+  return price;
 }
 
+/** Index of the last element of the sorted `list` that is <= value, or -1. */
+export function lastAtOrBelow(list, value) {
+  let low = 0;
+  let high = list.length;
+  while (low < high) {
+    const middle = (low + high) >> 1;
+    if (list[middle] <= value) low = middle + 1;
+    else high = middle;
+  }
+  return low - 1;
+}
+
+const WORD = 256; // a pool keeps its initialised ticks in bitmap words of 256, and swaps also stop at word ends
+const MAX_STEPS = 60;
+
 /**
- * Exact-input swap on a V3 style pool, as long as the price stays inside the
- * current tick-spacing interval. Returns { out, sqrtPrice } or null when the
- * swap would reach the end of the interval (we do not know the liquidity
- * beyond it, so we do not trade that far).
+ * Exact-input swap on a V3 style pool, step by step like the pool itself
+ * (Uniswap's SwapMath and its swap loop). Returns { out, sqrtPrice }, or null
+ * when the swap would go further than what we know about the pool.
+ *
+ * What we know: always the current tick-spacing interval. If the pool's ticks
+ * have been loaded (`pool.ticks`, see loader.mjs), every interval in the
+ * loaded range, so the swap may cross ticks where liquidity changes. A swap
+ * that runs out of known ground marks the pool with `wantsTicks`.
  */
 export function v3Swap(pool, zeroForOne, amountIn) {
-  const { sqrtPrice, liquidity } = pool;
-  if (liquidity === 0n) return null;
-  const [lower, upper] = pool.bounds ?? (pool.bounds = v3Bounds(pool));
-  const lessFee = (amountIn * (FEE_UNITS - pool.fee)) / FEE_UNITS;
-  if (zeroForOne) {
-    if (sqrtPrice <= lower || lessFee >= amount0Delta(lower, sqrtPrice, liquidity, true)) return null;
-    const numerator = liquidity << 96n;
-    const product = lessFee * sqrtPrice;
-    const next =
-      product <= MAX_UINT256
-        ? mulDivUp(numerator, sqrtPrice, numerator + product)
-        : divUp(numerator, numerator / sqrtPrice + lessFee);
-    return { out: amount1Delta(next, sqrtPrice, liquidity, false), sqrtPrice: next };
+  const { fee, spacing, ticks } = pool;
+  let { sqrtPrice, liquidity, tick } = pool;
+  let remaining = amountIn;
+  let out = 0n;
+  for (let step = 0; step < MAX_STEPS; step++) {
+    // Where this step stops at the latest: the next initialised tick, or the end of the bitmap word.
+    const interval = Math.floor(tick / spacing);
+    let next;
+    let crossed = null;
+    if (!ticks) {
+      next = (zeroForOne ? interval : interval + 1) * spacing; // the end of the only interval we know
+    } else if (zeroForOne) {
+      const wordStart = Math.floor(interval / WORD) * WORD;
+      if (wordStart < ticks.first) break;
+      next = wordStart * spacing;
+      const i = lastAtOrBelow(ticks.list, interval * spacing);
+      if (i >= 0 && ticks.list[i] >= next) crossed = ticks.at.get((next = ticks.list[i]));
+    } else {
+      const wordEnd = Math.floor((interval + 1) / WORD) * WORD + WORD - 1;
+      if (wordEnd > ticks.last) break;
+      next = wordEnd * spacing;
+      const i = lastAtOrBelow(ticks.list, (interval + 1) * spacing - 1) + 1;
+      if (i < ticks.list.length && ticks.list[i] <= next) crossed = ticks.at.get((next = ticks.list[i]));
+    }
+    const target = sqrtPriceAt(next);
+    const lessFee = (remaining * (FEE_UNITS - fee)) / FEE_UNITS;
+    const toTarget = zeroForOne ? amount0Delta(target, sqrtPrice, liquidity, true) : amount1Delta(sqrtPrice, target, liquidity, true);
+
+    if (lessFee < toTarget) {
+      // The swap ends inside this step.
+      if (zeroForOne) {
+        const numerator = liquidity << 96n;
+        const product = lessFee * sqrtPrice;
+        const end =
+          product <= MAX_UINT256
+            ? mulDivUp(numerator, sqrtPrice, numerator + product)
+            : divUp(numerator, numerator / sqrtPrice + lessFee);
+        return { out: out + amount1Delta(end, sqrtPrice, liquidity, false), sqrtPrice: end };
+      }
+      const end = sqrtPrice + (lessFee << 96n) / liquidity;
+      return { out: out + amount0Delta(sqrtPrice, end, liquidity, false), sqrtPrice: end };
+    }
+
+    // The swap reaches the stop and carries on beyond it, if we know what is there.
+    if (!ticks) break;
+    out += zeroForOne ? amount1Delta(target, sqrtPrice, liquidity, false) : amount0Delta(sqrtPrice, target, liquidity, false);
+    remaining -= toTarget + mulDivUp(toTarget, fee, FEE_UNITS - fee);
+    sqrtPrice = target;
+    if (crossed) liquidity += zeroForOne ? -crossed.net : crossed.net;
+    tick = zeroForOne ? next - 1 : next;
+    if (remaining <= 0n) return { out, sqrtPrice };
   }
-  if (sqrtPrice >= upper || lessFee >= amount1Delta(sqrtPrice, upper, liquidity, true)) return null;
-  const next = sqrtPrice + (lessFee << 96n) / liquidity;
-  return { out: amount0Delta(sqrtPrice, next, liquidity, false), sqrtPrice: next };
+  pool.wantsTicks = true;
+  return null;
 }
 
 // ---- Both kinds ----
