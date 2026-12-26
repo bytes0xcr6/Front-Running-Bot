@@ -196,7 +196,7 @@ Copies Ethereum, BSC, Base and Unichain as they are right now (needs network), h
 
 `npm run check:chains` checks that every chain's public nodes answer and can do what the bot asks of them, and that the sequencers and block builders it would send to are there (nothing is sent).
 
-Results on 26 December 2026: `npm test` 116 of 116; copies of Ethereum 12 of 12, Base 8 of 8, BSC 2 of 2, Unichain 2 of 2, each with the profit received equal to the profit predicted; `check:chains` 29 of 29 (BSC's public node was too slow to serve history in one of two runs that afternoon: use your own).
+Results on 26 December 2026: `npm test` 117 of 117; copies of Ethereum 12 of 12, Base 8 of 8, BSC 2 of 2, Unichain 2 of 2, each with the profit received equal to the profit predicted; `check:chains` 29 of 29 (BSC's public node was too slow to serve history in one of two runs that afternoon: use your own).
 
 Nothing has been sent to a real network: no contract deployed, no bundle, no transaction. That first step is yours.
 
