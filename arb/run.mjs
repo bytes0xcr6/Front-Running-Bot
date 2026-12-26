@@ -284,7 +284,10 @@ const summary = () => {
   const s = bot.stats;
   const late = verdicts.tooLate ? `, ${verdicts.tooLate} taken by someone faster` : "";
   say(`${blocksSeen} blocks, ${s.logs} events, ${bot.book.pools.size} pools, ${s.candidates} candidates, ${s.confirmed} confirmed, ${s.failed} refused by the node${late}`);
-  if (learner?.results) say(learner.summary());
+  if (learner?.results) {
+    const weighs = learner.explain().slice(0, 3).map(([what, weight]) => `${what} ${weight > 0 ? "+" : ""}${weight.toFixed(2)}`);
+    say(learner.summary() + (learner.results >= 20 ? `. What weighs most: ${weighs.join(", ")}` : ""));
+  }
 };
 setInterval(summary, 60_000).unref();
 for (const signal of ["SIGINT", "SIGTERM"]) {

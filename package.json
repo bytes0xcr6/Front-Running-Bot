@@ -1,7 +1,7 @@
 {
   "name": "frontrunningbot",
   "version": "2.0.0",
-  "description": "Read-only sandwich detector and atomic arbitrage bot for Uniswap V2/V3 style exchanges",
+  "description": "Atomic arbitrage bot for Uniswap V2, V3 and V4 style exchanges that learns from its results, and a read-only sandwich detector",
   "main": "bot.js",
   "scripts": {
     "start": "node --env-file-if-exists=.env arb/run.mjs",
@@ -13,7 +13,8 @@
     "test": "node --test",
     "test:fork": "FORK=all node --test test/arb.fork.test.mjs",
     "bench": "node scripts/bench.mjs",
-    "study": "node --env-file-if-exists=.env scripts/study.mjs"
+    "study": "node --env-file-if-exists=.env scripts/study.mjs",
+    "learn:eval": "node scripts/learn-eval.mjs"
   },
   "engines": {
     "node": ">=22.9"
