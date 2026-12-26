@@ -11,11 +11,24 @@ Version 1 of this repository was a sandwich bot. Version 2 does not attack anybo
 
 ## Is it profitable?
 
-Measure before you believe anything, including this file. The bot was run in simulation on all ten chains with free public nodes, and these are the numbers (see [Measurements](#measurements)):
+Measure before you believe anything, including this file. `npm run study` replays a recording of a chain and follows every price gap from the trade that opened it to the trade that closed it: who took it, how fast, and what they paid. Ten chains for 25 minutes on 26 December 2026 ([details](#who-takes-the-money)):
 
-- It finds real opportunities and its math matches the real pools to the last unit.
-- With free public nodes it is **not** profitable: the opportunities are few, small (cents), and gone within one block, taken by bots that sit next to the block builders.
-- Whether it can pay with a node of your own, close to the chain's sequencer, on less crowded pools, is something the dry run will tell you for free before you risk anything.
+- **Most of the money is taken inside the block that opened the gap**, by bots that see transactions before their block is published. This bot does not do that (see [What it does not do](#what-it-does-not-do)) and does not compete for it.
+- **What is left once the block is out is small and paid for dearly**: about $90 a day on Base and $160 a day on BSC *for all bots together*, and the winners gave up 80% of their gain in fees.
+- **The bot's own best finds were on Ethereum**: three trades worth $8.69 in those 25 minutes, the biggest of them ($8.54) still there a whole block later. Those are won by offering block builders a share of the profit in a private bundle, which the bot now does.
+- With free public nodes and public sending it is **not** profitable. What it takes to give it a chance is below; whether it then pays is something only a live trial with small amounts can tell.
+
+### What you need for it to pay
+
+| | What | Why | Cost |
+| --- | --- | --- | --- |
+| 1 | Send in private to block builders (Ethereum, BSC) | A trade that lost the race is not included and costs nothing. In public every late trade costs its gas. | Built in, free. A share of each profit goes to the builder (`TIP_SHARE`, 0.7 by default there). |
+| 2 | Let the contract decide (`attempt`) on every other chain | Arriving late costs a look (about 45,000 gas) and not a failed trade (170,000 to 650,000). | Built in. |
+| 3 | Your own node next to the sequencer, per chain | Deciding and signing take the bot about a millisecond; a public node adds 200 ms, which is a whole block on Base (200 ms) or Arbitrum (250 ms). | From about $500 a month per chain (Base: US East; Arbitrum: AWS us-east-2; OP Mainnet: Netherlands). |
+| 4 | Gas money in the operator key, topped up | Tips are paid by the operator in the chain's coin; profits arrive at the owner in the token traded. | 0.05 ETH is enough to start on Ethereum; cents on the rollups. |
+| 5 | Pools the big bots ignore | On the busy pairs twenty bots bid for every cent. | `npm run study` on your own recordings shows where gaps live longest. |
+
+A node of your own costs more than the whole of Base left on the table in the measurement. Start with number 1 on Ethereum, which costs nothing to try: a bundle that does not win is never charged.
 
 ## Quick start: simulation
 
@@ -48,18 +61,32 @@ No key, no contract and no money are needed. The bot follows the chain, and for 
 3. **Search.** When a pool changes, `arb/engine.mjs` looks at the cycles of two and three pools that go through it and start and end in a base token (the wrapped native coin or a stablecoin). `arb/cycles.mjs` sizes each one: a formula gives the best amount for simple pools, and a search refines it when the trade crosses V3 ticks.
 4. **Exact math.** `arb/math.mjs` repeats the pools' own integer arithmetic, including a V3 swap step by step across ticks, so the predicted profit is the real one to the last unit. Ticks are loaded the first time a paying trade needs them and kept current from events.
 5. **Rehearse.** Before anything is sent, the node runs the trade (`eth_call`) on the block the bot has seen, so the answer is about the same market the bot worked on. A trade that fails the rehearsal is dropped; pools that keep failing (tokens that tax transfers, for instance) are set aside for ten minutes. In live mode the trade must also still be there on the node's newest block, or it is not sent.
-6. **Execute** (`--live` only). One transaction to the `ArbExecutor` contract, which borrows the first token from the first pool, swaps along the cycle, repays, and sends the profit to the owner. If the cycle does not end with more than it started, the whole transaction reverts and only gas is lost.
+6. **Execute** (`--live` only). One transaction to the `ArbExecutor` contract, which borrows the first token from the first pool, swaps along the cycle, repays, and sends the profit to the owner. How it is sent depends on the chain:
+   - **Where block builders take private bundles** (Ethereum: Flashbots, Titan, BuilderNet; BSC: 48Club, BlockRazor, JetBldr) the trade goes to all of them, for the next two blocks. A builder only includes a bundle that does not revert, and the trade reverts unless it pays: one that lost the race is never included and costs nothing.
+   - **Everywhere else** the transaction calls `attempt`: when it runs, the contract reads the pools again, works out the best amount for the prices it finds, and trades only if that still pays more than its gas. On Base, Arbitrum and OP Mainnet it is sent straight to the sequencer's own endpoint.
+7. **Skip the rehearsal when it is safe.** Pools whose rehearsal has matched the bot's prediction to the last unit are trusted. A trade that only goes through trusted pools is sent the moment it is found, about 1 ms after the events arrive, without waiting for the node to rehearse it: the contract checks again anyway. `QUICK=0` turns this off.
 
 The bot never looks at pending transactions. It reacts to what is already confirmed.
 
 ## The contract
 
-`contracts/ArbExecutor.sol` (Solidity 0.8.28, about 260 lines, no dependencies).
+`contracts/ArbExecutor.sol` (Solidity 0.8.28, about 440 lines, no dependencies).
 
 - Borrows from the first pool (flash swap), so it needs no capital of its own.
-- Reverts unless the trade ends with a profit, which goes straight to the `owner`.
+- `execute` reverts unless the trade ends with a profit, which goes straight to the `owner`.
+- `attempt` looks first and trades only if it pays; if the gap is gone it stops without reverting. It sizes the trade itself from the pools as they are at that moment, up to the amount the bot asked for.
 - Two roles. The `owner` receives the profits and can rescue tokens or change the operator. The `operator` is the key the bot signs with, and can only run trades: if it is stolen, the thief can waste its gas and nothing else.
 - Holds no funds between trades. Pools can only call back in the middle of a trade the contract started, for the path it was given, for exactly the amount it expects.
+
+Gas, measured on a local chain with the real Uniswap contracts:
+
+| Route | Trade with `execute` | Trade with `attempt` | Late with `execute` (reverts) | Late with `attempt` |
+| --- | ---: | ---: | ---: | ---: |
+| V2 + V2 | 171,692 | 163,592 | 166,440 | 40,625 |
+| V3 + V2 | 166,447 | 172,780 | 184,758 | 44,132 |
+| V3 + V3 | 201,745 | 212,713 | 193,934 | 47,603 |
+
+On copies of Ethereum, Base and BSC, with real pools, a late `attempt` costs 44,919 to 53,495 gas.
 
 The tests attack it with hostile pools (that keep the input, ask to be paid twice or too much, call back in, swap the path for their own, or take only part of their input) and with a stolen operator key (`test/arb.e2e.test.mjs`). It has **not** been audited by a third party.
 
@@ -87,7 +114,24 @@ Only after the simulation shows opportunities that last. You will lose the gas o
 
 `RPC_HTTP` can list several nodes separated by commas: the next one takes over when one is unreachable or says it is being asked too much.
 
-Settings: `MIN_NET_USD` (smallest profit after gas worth sending, default 0.02), `TIP_SHARE` (share of the expected profit offered as priority fee, default 0.3), `RPC_SEND` (where to send transactions, for instance a private relay, so they are not seen before they are included).
+When it starts, the bot says how it will send:
+
+```
+[13:41:02] ethereum LIVE: 512 pools known after 2100 ms, min profit $0.02
+[13:41:02] ethereum trades go as private bundles to 3 block builders, offering 70% of the profit
+```
+
+| Setting | Meaning | Default |
+| --- | --- | --- |
+| `MIN_NET_USD` | Smallest profit after gas worth sending. | 0.02 |
+| `TIP_SHARE` | Share of the expected profit offered as priority fee. The contract is told not to trade for less than gas plus this tip, so the tip never costs more than the trade brings. | 0.7 with builders, else 0.3 |
+| `PRIVATE=0` | Send in public even where builders take bundles. | bundles where available |
+| `RELAYS` | Your own list of builders, separated by commas. `RELAY_STYLE=bsc` for BSC builders. | the chain's list |
+| `RELAY_KEY` | Key that signs the requests to builders. It is an identity, not a wallet: it needs no funds, and keeps the operator's address out of the requests. | the operator key |
+| `RPC_SEND` | Where to send transactions when not in bundles. | the chain's sequencer, else `RPC_HTTP` |
+| `QUICK=0` | Always wait for the rehearsal before sending. | off |
+
+A chain that is not in `arb/chains.mjs` can be run from a file with the same fields: `npm start my-chain.json`.
 
 Risks you take in live mode: gas spent on reverted transactions; bugs in the contract or the bot; tokens that behave unexpectedly; your keys. Trading may be regulated where you live. Nothing here is financial advice.
 
@@ -99,7 +143,10 @@ npm test
 
 | File | What it proves |
 | --- | --- |
-| `test/arb.e2e.test.mjs` | On a local chain with the real Uniswap V2 and V3 contracts: the bot finds each kind of cycle, the profit received equals the profit predicted to the last unit (also across several V3 ticks), live sending and the deploy script work, and the contract resists hostile pools and a stolen key. |
+| `test/arb.e2e.test.mjs` | On a local chain with the real Uniswap V2 and V3 contracts: the bot finds each kind of cycle, the profit received equals the profit predicted to the last unit (also across several V3 ticks), `attempt` sizes the trade as the bot does and stops cheaply when the gap is gone, trusted pools are traded without a rehearsal, the deploy script works, and the contract resists hostile pools and a stolen key. |
+| `test/arb.live.test.mjs` | The program itself, started with `--live` against a local chain as a user would start it: it follows the chain, finds the gap a trader opens, sends the trade and the owner is paid. Once sending directly, once through a stand-in block builder. |
+| `test/arb.send.test.mjs` | Private bundles: a winning trade is included with the agreed tip; a trade that lost the race is never included and costs not a wei; requests are signed with the identity key; BSC builders get their own format. |
+| `test/arb.study.test.mjs` | The census tells arbitrage from ordinary trades and the same block from the next. |
 | `test/arb.unit.test.mjs` | The pool math, fee learning, sizing and the engine's choices. |
 | `test/arb.replay.test.mjs` | A recording of the real Base market always produces the same trades. |
 | `test/arb.node.test.mjs` | The connection: moving to another node when one is busy, and following blocks by polling. |
@@ -109,32 +156,56 @@ npm test
 npm run test:fork
 ```
 
-Copies Ethereum, BSC and Base as they are right now (needs network), has a trader move a real pool, and checks that the bot closes the gap between real pools (Uniswap, PancakeSwap, Aerodrome) with the exact profit it predicted. Use `FORK=base` for one chain and `FORK_RPC_BASE=https://...` for a node of your own.
+Copies Ethereum, BSC and Base as they are right now (needs network), has a trader move a real pool, and checks that the bot closes the gap between real pools (Uniswap, PancakeSwap, Aerodrome) with the exact profit it predicted, both ways of sending. Use `FORK=base` for one chain and `FORK_RPC_BASE=https://...` for a node of your own.
 
-`npm run check:chains` checks that every chain's public nodes answer and can do what the bot asks of them.
+`npm run check:chains` checks that every chain's public nodes answer and can do what the bot asks of them, and that the sequencers and block builders it would send to are there (nothing is sent).
 
-Results on 26 December 2026: `npm test` 64 of 64; copies of Ethereum 4 of 4, BSC 2 of 2, Base 4 of 4, each with the profit received equal to the profit predicted.
+Results on 26 December 2026: `npm test` 82 of 82; copies of Ethereum 4 of 4, BSC 2 of 2, Base 4 of 4, each with the profit received equal to the profit predicted; `check:chains` 10 of 10.
+
+Nothing has been sent to a real network: no contract deployed, no bundle, no transaction. That first step is yours.
 
 ## Measurements
 
-All ten chains at once for ten and a half minutes, free public nodes, any trade that leaves more than half a cent after gas (26 December 2026):
+### Who takes the money
 
-| Chain | Blocks | Pools met | Trades the node confirmed | Their sum | Biggest | Refused by the node |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Base | 2469 | 747 | 11 | $0.43 | $0.13 | 6 |
-| BSC | 1353 | 3127 | 0 | | | 51 |
-| Arbitrum | 393 | 123 | 0 | | | 6 |
-| Optimism | 108 | 91 | 0 | | | 2 |
-| Polygon | 323 | 164 | 0 | | | 0 |
-| Ethereum | 51 | 496 | 0 | | | 0 |
-| Avalanche, Sonic, Linea, Unichain | 95 | 78 | 0 | | | 0 |
+```
+ARB_CAPTURE=base.json.gz npm start base      # record for a while, stop with Ctrl+C
+npm run study base.json.gz
+```
 
-- **Every one of the 11 trades was gone at the next look**, within the same block or the one after. From the events arriving to a rehearsed trade the bot took about 0.2 s, nearly all of it waiting for the public node; the bots that win are next to the block builder and take milliseconds.
-- Three earlier runs gave $0.78 in 25 minutes, $0.32 in 10 and $2.11 in 10 (of which $1.37 was a single trade on Ethereum that lasted one block).
-- The refusals are the node saying no to a trade the bot liked. Nearly all are tokens that tax or block their own transfers (all 51 on BSC); the rest are pools that raise their fee in the block of the trade. Nothing is lost on them: a refused trade is never sent.
-- A rough sample of what every bot together collected on these pools while this was built: about $75 an hour on BSC, $33 on Ethereum, $14 on Polygon and $7 on Base, with the three biggest bots taking 75% to 100% of it.
+All ten chains recorded at once for 25 minutes (26 December 2026, 13:07 to 13:32 UTC), every gap worth more than a cent after gas:
 
-So: the bot is correct and fast enough in its own code, and it does not make money from where it was measured. What is left to win is the distance to the chain, which is a matter of infrastructure and not of this code.
+| Chain | Gaps | Worth | Taken by arbitrage bots | Of that, still there after the opening block | Winner's fees, share of the gain |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Ethereum | 41 | $157 | $107 | $0 | 18% in fees, plus direct payments to builders |
+| BSC | 107 | $161 | $23 | $2.72 (12%) | paid inside bundles |
+| Base | 90 | $12 | $7.42 | $1.53 (21%) | 81% |
+| Polygon | 31 | $9.51 | $4.44 | $0.07 (2%) | 2% |
+| Arbitrum | 6 | $6.89 | $0.12 | $0.12 | 86% |
+| Optimism, Avalanche, Sonic, Linea, Unichain | 0 | | | | |
+
+- On Base the winners sit right behind the trade that opened the gap, in the same block, paying 8 times the usual gas price: twenty different bots in 25 minutes.
+- On Ethereum, $15 of gaps lived to the next block or longer and were closed there by a single one-sided trade, not by an arbitrage between pools. That is the money a bundle for the next block bids for.
+- The rest of each "Worth" column was closed by ordinary trades that happened to go the right way.
+- The study ends with the routes whose gaps outlived their block, and how many of them an arbitrage took: the pools where a bot that waits for a block is least outrun. `--out study.json` keeps them with full addresses.
+
+### What the bot found
+
+The bot in simulation during the same 25 minutes, free public nodes, any trade that leaves more than half a cent after gas:
+
+| Chain | Trades the node confirmed | Their sum | Biggest | Refused by the node |
+| --- | ---: | ---: | ---: | ---: |
+| Ethereum | 3 | $8.69 | $8.54 | 0 |
+| BSC | 14 | $1.74 | | 138 |
+| Base | 50 | $1.47 | $0.22 | |
+| Arbitrum, Optimism, Polygon | 3 | $0.06 | $0.03 | |
+| Avalanche, Sonic, Linea, Unichain | 0 | | | |
+
+- The $8.54 trade was between the two Uniswap V3 pools of USDC and WETH (0.3% and 0.05%), found 529 ms after its block and still there 11 seconds later, until the next block.
+- On Base, 2 of the 50 were still there at a later look. From the events arriving to a rehearsed trade the bot took about 0.2 s, nearly all of it waiting for the public node.
+- The refusals are the node saying no to a trade the bot liked. Nearly all are tokens that tax or block their own transfers; the rest are pools that raise their fee in the block of the trade. Nothing is lost on them: a refused trade is never sent.
+
+So: the bot is correct and fast in its own code, sends in the way that costs least when it loses, and does not make money from a free public node. What is left to win is the distance to the chain and the bidding, which a live trial measures and this file cannot.
 
 ## Speed
 
@@ -176,7 +247,7 @@ Sandwich in block 141570182, ZEC -> 0xa2bcde57c51225f0ce909cf9b962442d091d7777
 - Curve, Balancer, Uniswap V4 and Solidly stable pairs (different math).
 - Cycles of more than three pools, or across chains.
 - Tokens that tax transfers, and pools that change their fee within the block of a trade: the rehearsal rejects them, the bot does not predict them.
-- Anything with pending transactions.
+- Anything with pending transactions. Most arbitrage money is taken by bots that watch trades before they are confirmed and place their own right behind them. That is the same machinery as a sandwich, which this repository used to be, and it is left out on purpose.
 
 ## License
 

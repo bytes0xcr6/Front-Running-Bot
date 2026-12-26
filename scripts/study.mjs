@@ -162,3 +162,10 @@ if (r.takenUsd > 0) {
 } else {
   console.log(`  No gap was taken by an arbitrage in this recording.`);
 }
+
+if (report.lingering.length) {
+  console.log(`\nRoutes whose gaps outlived their block (gaps, worth, how many an arbitrage took)`);
+  for (const route of report.lingering) {
+    console.log(`  ${route.pools.map((pool) => pool.slice(0, 10)).join(" > ").padEnd(36)} ${route.kinds.padEnd(9)} ${String(route.count).padStart(3)} ${money(route.usd).padStart(8)}  ${route.tookIt}`);
+  }
+}

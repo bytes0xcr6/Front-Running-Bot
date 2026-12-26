@@ -192,6 +192,23 @@ const table = (rows, key) => {
  * figure that matters to a bot that waits for a block before it acts: how much of what
  * arbitrageurs took was still there when the block that opened it had been published.
  */
+function lingering(gaps, top = 10) {
+  const routes = new Map();
+  for (const o of gaps) {
+    if (o.closedBlock !== undefined && o.closedBlock <= o.openedBlock) continue;
+    const key = o.pools.join(" > ");
+    const route = routes.get(key) ?? { pools: o.pools, kinds: o.kinds, count: 0, usd: 0, tookIt: 0 };
+    route.count++;
+    route.usd += o.netUsd;
+    if (o.how.startsWith("arbitrage")) route.tookIt++;
+    routes.set(key, route);
+  }
+  return [...routes.values()]
+    .sort((a, b) => b.usd - a.usd)
+    .slice(0, top)
+    .map((route) => ({ ...route, usd: +route.usd.toFixed(4) }));
+}
+
 export function summarise(gaps, minutes) {
   const taken = gaps.filter((o) => o.how.startsWith("arbitrage"));
   const waited = taken.filter((o) => o.closedBlock > o.openedBlock);
@@ -204,6 +221,9 @@ export function summarise(gaps, minutes) {
     byCloser: table(gaps, "how"),
     taken: table(taken, "pace"),
     takenByKind: table(taken, "kinds"),
+    // Routes whose gaps outlived the block that opened them, whoever closed them (or nobody):
+    // where a bot that waits for a block is least outrun.
+    lingering: lingering(gaps),
     reach: {
       takenUsd: +takenUsd.toFixed(4),
       // Closed by a later block than the one that opened them: a bot that reads blocks had a chance.

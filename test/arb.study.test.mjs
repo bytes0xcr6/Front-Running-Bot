@@ -116,6 +116,9 @@ test("tells a gap closed inside its own block from one that waited for the next"
   assert.equal(together.reach.afterTheBlockUsd, 0, "nothing was left for a bot that waits for the block");
   assert.equal(apart.taken[0].name, "next block");
   assert.equal(apart.reach.afterTheBlockShare, 1);
+  // The routes worth watching are those whose gaps outlive their block.
+  assert.equal(together.lingering.some((route) => route.tookIt > 0), false);
+  assert.ok(apart.lingering.length > 0 && apart.lingering[0].tookIt > 0 && apart.lingering[0].pools.length === 2);
   assert.equal(apart.reach.takenUsd, together.reach.takenUsd);
   assert.equal(apart.byCloser.map((row) => row.name).sort().join(), "arbitrage on the same pools,nobody,ordinary trade");
 });
