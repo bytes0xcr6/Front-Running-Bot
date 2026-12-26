@@ -6,7 +6,11 @@ import { bestTrade, eachCycle, markShallow, outlook } from "./cycles.mjs";
 const GAS_BASE = 90_000;
 const GAS_V2_HOP = 80_000;
 const GAS_V3_HOP = 110_000;
-const hopGas = (pool) => (pool.v3 ? GAS_V3_HOP : GAS_V2_HOP);
+// Uniswap V4 keeps every pool in one contract and moves no tokens between its own pools:
+// a swap there is cheaper (measured: two V4 swaps 174,000 gas, V2 then V4 228,000).
+const GAS_V4_HOP = 70_000;
+const GAS_NATIVE = 15_000; // wrapping or unwrapping the native coin on the way
+const hopGas = (pool) => (pool.v4 ? GAS_V4_HOP + (pool.native ? GAS_NATIVE : 0) : pool.v3 ? GAS_V3_HOP : GAS_V2_HOP);
 
 export class Engine {
   /**
@@ -132,10 +136,13 @@ export class Engine {
           }
         }
       }
-      // A trade ran out of what we know of these pools.
-      if (a.wantsTicks) this.thirsty.add(a);
-      if (b.wantsTicks) this.thirsty.add(b);
-      if (c !== null && c.wantsTicks) this.thirsty.add(c);
+      // A trade ran out of what we know of these pools. Once one of them is in the way, the
+      // next one will be as soon as it is out of it: ask for all that have none, in one go.
+      if (a.wantsTicks || b.wantsTicks || (c !== null && c.wantsTicks)) {
+        for (const pool of c === null ? [a, b] : [a, b, c]) {
+          if (pool.wantsTicks || (pool.v3 && !pool.ticks && !pool.noTicks)) this.thirsty.add(pool);
+        }
+      }
     };
     for (const pool of changed) {
       for (base of this.bases) eachCycle(this.book, pool, base, consider);
