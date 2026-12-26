@@ -76,6 +76,21 @@ describe("asking several nodes", () => {
     assert.deepEqual(asked, [3, 3, 3, 2]);
   });
 
+  test("a node that refuses the range itself is not asked for ever, and the first refusal is the one reported", async () => {
+    const asked = [];
+    const node = await start(({ params }) => {
+      asked.push(params[0].topics[0].length);
+      return { error: { code: -32602, message: asked.length === 1 ? "requested range too large" : "no" } };
+    });
+    const rpc = httpRpc([node.url]);
+    await assert.rejects(fetchLogs(rpc, ["0xa", "0xb", "0xc", "0xd"], 1, 9000, 9000), /requested range too large/);
+    assert.deepEqual(asked, [4, 2, 1]);
+    // Nothing was learned about this node: the next request starts whole again.
+    asked.length = 0;
+    await assert.rejects(fetchLogs(rpc, ["0xa", "0xb", "0xc", "0xd"], 1, 2));
+    assert.equal(asked[0], 4);
+  });
+
   test("gives up, saying why, when every node stays busy", async () => {
     const busy = await start(() => ({ status: 429 }));
     const rpc = httpRpc(busy.url, { retries: 1 });

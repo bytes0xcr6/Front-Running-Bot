@@ -57,24 +57,28 @@ const hex = (n) => "0x" + n.toString(16);
 /** Logs of a block range, fetched in chunks the node accepts. */
 export async function fetchLogs(rpc, topics, fromBlock, toBlock, chunk = 100) {
   const logs = [];
-  // Some nodes take only a few kinds of event per request (BSC's public ones: "exceed max
-  // addresses or topics"). Then ask for them in smaller groups and put the answers in order.
+  // Some nodes take only a few kinds of event per request, and say so in their own words
+  // (BSC's public ones: "exceed max addresses or topics"; Arc's: "requested range too large").
+  // When a request is refused, ask again for fewer kinds at a time and put the answers in order.
   let perCall = topicsPerCall.get(rpc) ?? topics.length;
   for (let from = fromBlock; from <= toBlock; from += chunk) {
     const to = Math.min(toBlock, from + chunk - 1);
-    for (;;) {
+    let refusal;
+    for (let trying = perCall; ; trying = Math.ceil(trying / 2)) {
       try {
         const found = [];
-        for (let at = 0; at === 0 || at < topics.length; at += Math.max(1, perCall)) {
-          found.push(...(await rpc("eth_getLogs", [{ fromBlock: hex(from), toBlock: hex(to), topics: [topics.slice(at, at + perCall)] }])));
+        for (let at = 0; at === 0 || at < topics.length; at += Math.max(1, trying)) {
+          found.push(...(await rpc("eth_getLogs", [{ fromBlock: hex(from), toBlock: hex(to), topics: [topics.slice(at, at + trying)] }])));
         }
-        if (perCall < topics.length) found.sort((a, b) => Number(a.blockNumber) - Number(b.blockNumber) || Number(a.logIndex) - Number(b.logIndex));
+        if (trying < topics.length) found.sort((a, b) => Number(a.blockNumber) - Number(b.blockNumber) || Number(a.logIndex) - Number(b.logIndex));
         logs.push(...found);
+        if (trying !== perCall) topicsPerCall.set(rpc, (perCall = trying)); // what this node takes, for the next time
         break;
       } catch (error) {
-        if (perCall <= 1 || !/topics/i.test(error.message)) throw error;
-        perCall = Math.ceil(perCall / 2);
-        topicsPerCall.set(rpc, perCall);
+        // Only a node's own "no" is worth asking again in smaller pieces; one kind at a time is the end.
+        if (!error.final) throw error;
+        refusal ??= error;
+        if (trying <= 1) throw refusal;
       }
     }
   }
