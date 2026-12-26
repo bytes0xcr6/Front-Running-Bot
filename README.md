@@ -26,7 +26,7 @@ Measure before you believe anything, including this file. `npm run study` replay
 | 2 | Let the contract decide (`attempt`) on every other chain | Arriving late costs a look (about 45,000 gas) and not a failed trade (170,000 to 650,000). | Built in. |
 | 3 | Your own node next to the sequencer, per chain | Deciding and signing take the bot about a millisecond; a public node adds 200 ms, which is a whole block on Base (200 ms) or Arbitrum (250 ms). | From about $500 a month per chain (Base: US East; Arbitrum: AWS us-east-2; OP Mainnet: Netherlands). |
 | 4 | Gas money in the operator key, topped up | Tips are paid by the operator in the chain's coin; profits arrive at the owner in the token traded. | 0.05 ETH is enough to start on Ethereum; cents on the rollups. |
-| 5 | Pools the big bots ignore | On the busy pairs twenty bots bid for every cent. | `npm run study` on your own recordings shows where gaps live longest. |
+| 5 | Pools and chains the big bots ignore | On the busy pairs twenty bots bid for every cent. On Robinhood Chain, six months old, the winners paid 42% of their gain; on Base, 81%. | `npm run study` on your own recordings shows where gaps live longest. |
 
 A node of your own costs more than the whole of Base left on the table in the measurement. Start with number 1 on Ethereum, which costs nothing to try: a bundle that does not win is never charged.
 
@@ -158,7 +158,7 @@ Copies Ethereum, BSC and Base as they are right now (needs network), has a trade
 
 `npm run check:chains` checks that every chain's public nodes answer and can do what the bot asks of them, and that the sequencers and block builders it would send to are there (nothing is sent).
 
-Results on 26 December 2026: `npm test` 82 of 82; copies of Ethereum 4 of 4, BSC 2 of 2, Base 4 of 4, each with the profit received equal to the profit predicted; `check:chains` 29 of 29.
+Results on 26 December 2026: `npm test` 85 of 85; copies of Ethereum 4 of 4, BSC 2 of 2, Base 4 of 4, each with the profit received equal to the profit predicted; `check:chains` 29 of 29.
 
 Nothing has been sent to a real network: no contract deployed, no bundle, no transaction. That first step is yours.
 
@@ -187,6 +187,8 @@ All ten chains recorded at once for 25 minutes (26 December 2026, 13:07 to 13:32
 - The rest of each "Worth" column was closed by ordinary trades that happened to go the right way.
 - The study ends with the routes whose gaps outlived their block, and how many of them an arbitrage took: the pools where a bot that waits for a block is least outrun. `--out study.json` keeps them with full addresses.
 
+The 19 newer chains, recorded for 13 minutes the same afternoon: only Robinhood Chain had gaps worth counting (21 gaps, $3.12; arbitrage bots took $2.07, of which $0.67 after the opening block; the winners paid 42% of their gain in fees). X Layer and Fraxtal had five gaps of cents between them and the rest none: their V2 and V3 pools are quiet, and on several of them most of the volume is on Uniswap V4.
+
 ### What the bot found
 
 The bot in simulation during the same 25 minutes, free public nodes, any trade that leaves more than half a cent after gas:
@@ -198,6 +200,8 @@ The bot in simulation during the same 25 minutes, free public nodes, any trade t
 | Base | 50 | $1.47 | $0.22 | |
 | Arbitrum, Optimism, Polygon | 3 | $0.06 | $0.03 | |
 | Avalanche, Sonic, Linea, Unichain | 0 | | | |
+| Robinhood Chain (13 minutes) | 7 | $0.98 | $0.60 | 7 |
+| The other 18 newer chains (13 minutes) | 0 | | | |
 
 - The $8.54 trade was between the two Uniswap V3 pools of USDC and WETH (0.3% and 0.05%), found 529 ms after its block and still there 11 seconds later, until the next block.
 - On Base, 2 of the 50 were still there at a later look. From the events arriving to a rehearsed trade the bot took about 0.2 s, nearly all of it waiting for the public node.
