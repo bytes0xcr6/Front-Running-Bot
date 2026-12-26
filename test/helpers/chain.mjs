@@ -1,8 +1,10 @@
-// A throwaway local chain (anvil) with real Uniswap V2 and V3 contracts, for tests.
+// A throwaway local chain (anvil) with real Uniswap V2, V3 and V4 contracts, for tests.
 import { spawn } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { createPublicClient, createWalletClient, encodeDeployData, http, parseAbi } from "viem";
+import { TOPIC } from "../../arb/events.mjs";
+import { v4PoolId } from "../../arb/loader.mjs";
 import { privateKeyToAccount } from "viem/accounts";
 import { foundry } from "viem/chains";
 import { build, foundryTool } from "../../scripts/build-contract.mjs";
@@ -34,7 +36,9 @@ export const ABI = {
   v2Factory: artifactOf("@uniswap/v2-core/build/UniswapV2Factory.json").abi,
   v3Factory: artifactOf("@uniswap/v3-core/artifacts/contracts/UniswapV3Factory.sol/UniswapV3Factory.json").abi,
   pool: artifactOf("@uniswap/v3-core/artifacts/contracts/UniswapV3Pool.sol/UniswapV3Pool.json").abi,
+  v4Manager: artifactOf("@uniswap/v4-core/out/PoolManager.sol/PoolManager.json").abi,
 };
+export const NO_HOOK = "0x0000000000000000000000000000000000000000";
 
 let nextPort = 8600 + (process.pid % 300);
 
@@ -136,6 +140,7 @@ export function contracts() {
     build();
     const v2 = artifactOf("@uniswap/v2-core/build/UniswapV2Factory.json");
     const v3 = artifactOf("@uniswap/v3-core/artifacts/contracts/UniswapV3Factory.sol/UniswapV3Factory.json");
+    const v4 = artifactOf("@uniswap/v4-core/out/PoolManager.sol/PoolManager.json");
     compiled = {
       executor: own("ArbExecutor"),
       token: own("TestToken"),
@@ -145,6 +150,10 @@ export function contracts() {
       multicall: own("Multicall"),
       v2Factory: { abi: v2.abi, bytecode: v2.bytecode.startsWith("0x") ? v2.bytecode : "0x" + v2.bytecode },
       v3Factory: { abi: v3.abi, bytecode: v3.bytecode },
+      v4Manager: { abi: v4.abi, bytecode: v4.bytecode.object },
+      v4Helper: own("V4Helper"),
+      wrapped: own("TestToken", "TestWrapped"),
+      watchingHook: { abi: ours("V4Helper", "WatchingHook").abi, code: ours("V4Helper", "WatchingHook").deployedBytecode.object },
     };
   }
   return compiled;
@@ -230,10 +239,60 @@ export async function market(chain) {
     await chain.write(0, helper, c.v3Helper.abi, "swap", [pool, token0 === tokenIn, amountIn]);
   };
 
+  // ---- Uniswap V4: the real PoolManager, and a helper standing in for the PositionManager ----
+  const manager = await chain.deploy(c.v4Manager, [chain.addresses[0]]);
+  const v4Helper = await chain.deploy(c.v4Helper, [manager]);
+  await chain.rpc("anvil_setBalance", [v4Helper, "0x" + (10n ** 30n).toString(16)]);
+  const v4 = { manager, positions: v4Helper };
+
+  /** A wrapped native coin (like WETH), with coins behind it to unwrap. */
+  const wrapped = async () => {
+    const token = await chain.deploy(c.wrapped);
+    await chain.rpc("anvil_setBalance", [token, "0x" + (10n ** 30n).toString(16)]);
+    return token;
+  };
+
+  /**
+   * A V4 pool priced at amountB of `b` per amountA of `a`, with liquidity around that price.
+   * With `native`, `a` is the wrapped token and the pool holds the coin itself.
+   * Returns { id, key }: the id is how the bot knows the pool.
+   */
+  const v4Pool = async (a, b, amountA, amountB, { fee = 3000, spacing = 60, liquidity = units(50_000), width = 6000, hooks = NO_HOOK, native = false } = {}) => {
+    const currencyA = native ? NO_HOOK : a;
+    const aIs0 = BigInt(currencyA) < BigInt(b);
+    const key = { currency0: aIs0 ? currencyA : b, currency1: aIs0 ? b : currencyA, fee, tickSpacing: spacing, hooks };
+    const price = aIs0 ? sqrtPriceX96(amountB, amountA) : sqrtPriceX96(amountA, amountB);
+    const receipt = await chain.write(0, manager, ABI.v4Manager, "initialize", [key, price]);
+    const created = receipt.logs.find((log) => log.topics[0] === TOPIC.v4Initialize);
+    const tick = Number(BigInt.asIntN(24, BigInt("0x" + created.data.slice(2 + 4 * 64, 2 + 5 * 64))));
+    const middle = Math.round(tick / spacing) * spacing;
+    for (const t of [key.currency0, key.currency1]) if (t !== NO_HOOK) await chain.write(0, t, ABI.token, "mint", [v4Helper, units(1e12)]);
+    await chain.write(0, v4Helper, c.v4Helper.abi, "add", [key, middle - width, middle + width, liquidity]);
+    return { id: v4PoolId({ ...key, spacing }), key, middle };
+  };
+
+  /** Adds a position to a V4 pool, `below` and `above` ticks away from where it was created. */
+  const v4Position = async ({ key, middle }, below, above, liquidity) =>
+    chain.write(0, v4Helper, c.v4Helper.abi, "add", [key, middle - below, middle + above, liquidity]);
+
+  /** Swaps on a V4 pool, paying from the helper's balance. `tokenIn` is the wrapped token for the native coin. */
+  const v4Swap = async ({ key }, tokenIn, amountIn) => {
+    const zeroForOne = key.currency0 === tokenIn || (key.currency0 === NO_HOOK && key.currency1 !== tokenIn);
+    const currency = zeroForOne ? key.currency0 : key.currency1;
+    if (currency !== NO_HOOK) await chain.write(0, currency, ABI.token, "mint", [v4Helper, amountIn]);
+    await chain.write(0, v4Helper, c.v4Helper.abi, "swap", [key, zeroForOne, amountIn]);
+  };
+
+  /** A hook that only watches swaps, at an address that says so (its last byte is 0x80: called before each swap). */
+  const watchingHook = async (address = "0x00000000000000000000000000000000dead0080") => {
+    await chain.rpc("anvil_setCode", [address, c.watchingHook.code]);
+    return address;
+  };
+
   /** Deploys the executor: wallet 1 owns it, wallet 2 operates it. */
   const executor = () => chain.deploy(c.executor, [chain.addresses[1], chain.addresses[2]]);
 
-  return { multicall, v2Factories, v3Factory, helper, token, v2Pair, v2Swap, v3Pool, v3Position, v3Swap, executor, contracts: c };
+  return { multicall, v2Factories, v3Factory, helper, token, v2Pair, v2Swap, v3Pool, v3Position, v3Swap, v4, wrapped, v4Pool, v4Position, v4Swap, watchingHook, executor, contracts: c };
 }
 
 /** All pool events of the chain so far, grouped by block, oldest first. */

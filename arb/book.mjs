@@ -12,9 +12,10 @@ const blank = () => ({
   address: undefined, ignored: false, strikes: 0, banned: undefined, v3: undefined,
   token0: undefined, token1: undefined, factory: undefined, block: undefined, fee: undefined, spacing: undefined,
   reserve0: undefined, reserve1: undefined, float0: undefined, float1: undefined, syncIndex: undefined,
-  sqrtPrice: undefined, tick: undefined, liquidity: undefined,
+  sqrtPrice: undefined, tick: undefined, liquidity: undefined, asOfBlock: undefined, asOfIndex: undefined,
   ticks: undefined, wantsTicks: undefined, noTicks: undefined, ticksAskedAt: undefined, positionsBlock: undefined,
   feeMoves: undefined, feeReadAt: undefined, proven: false,
+  v4: undefined, manager: undefined, hooks: undefined, keyFee: undefined, feeBack: undefined, native: undefined, hooked: undefined, stateSlot: undefined,
   keep: undefined, keepOfFee: undefined, room0: undefined, room1: undefined, roomSqrtPrice: undefined, roomLiquidity: undefined, roomTick: undefined,
 });
 
@@ -23,6 +24,15 @@ export class Book {
   byPair = new Map(); // token -> other token -> pools trading the two (both ways round)
   byToken = new Map(); // token -> pools trading it
   unknown = new Set(); // addresses seen in events whose details we still need
+
+  /**
+   * @param v4 the chain's Uniswap V4 PoolManager, if it has one. Its pools have no
+   *        address of their own: the book knows each by its id (32 bytes), and
+   *        only this contract's events are taken as theirs.
+   */
+  constructor({ v4 } = {}) {
+    this.v4 = v4?.toLowerCase();
+  }
 
   /**
    * Registers what a pool is. `meta` comes from the chain: { token0, token1,
@@ -47,8 +57,12 @@ export class Book {
       newest = Math.max(newest, event.block);
     }
     if (meta.block >= newest) {
-      if (pool.v3) setV3State(pool, fresh.sqrtPrice, fresh.tick, fresh.liquidity);
-      else Object.assign(pool, { reserve0: fresh.reserve0, reserve1: fresh.reserve1, float0: fresh.float0, float1: fresh.float1 });
+      if (pool.v3) {
+        setV3State(pool, fresh.sqrtPrice, fresh.tick, fresh.liquidity);
+        // Read at the end of that block: positions added up to then are already counted.
+        pool.asOfBlock = meta.block;
+        pool.asOfIndex = Infinity;
+      } else Object.assign(pool, { reserve0: fresh.reserve0, reserve1: fresh.reserve1, float0: fresh.float0, float1: fresh.float1 });
     }
     for (const token of [pool.token0, pool.token1]) {
       const list = this.byToken.get(token);
@@ -73,9 +87,14 @@ export class Book {
     return this.byPair.get(a)?.get(b) ?? NONE;
   }
 
-  /** Records a pool's new fee (some V3 style pools change theirs as the market moves). */
-  setFee(pool, fee) {
+  /**
+   * Records a pool's new fee (some V3 style pools change theirs as the market moves).
+   * A V4 pool can charge one fee selling token0 (`fee`) and another selling token1 (`feeBack`).
+   */
+  setFee(pool, fee, feeBack) {
     pool.fee = fee; // what is worked out from the fee is checked against it on every use (math.mjs)
+    pool.feeBack = feeBack === fee ? undefined : feeBack;
+    pool.keep = undefined;
   }
 
   /**
@@ -87,15 +106,21 @@ export class Book {
     if (!event) return null;
     event.index = Number(log.logIndex);
     event.block = Number(log.blockNumber);
-    let pool = this.pools.get(log.address);
+    let address = log.address;
+    if (event.id !== undefined) {
+      if (address !== this.v4) return null; // anybody can emit an event that looks like the PoolManager's
+      address = event.id;
+    }
+    let pool = this.pools.get(address);
     if (!pool) {
       // First time we see this address: remember the event until we know the pool.
-      this.unknown.add(log.address);
-      pool = { address: log.address, early: [] };
-      this.pools.set(log.address, pool);
+      this.unknown.add(address);
+      pool = { address, early: [] };
+      this.pools.set(address, pool);
     }
     if (pool.early) {
-      if (pool.early.length < 64) pool.early.push(event);
+      if (event.kind === "v4init") pool.key = event.key; // a V4 pool being created says what it is made of
+      else if (pool.early.length < 64) pool.early.push(event);
       return null;
     }
     if (pool.ignored) return null;
@@ -140,7 +165,15 @@ export class Book {
         pool.sqrtPrice = event.sqrtPrice;
         pool.liquidity = event.liquidity;
         pool.tick = event.tick;
+        pool.asOfBlock = event.block;
+        pool.asOfIndex = event.index;
         setV3Floats(pool);
+        // A V4 swap says what it was charged, in the direction it went (the trader's own amount is negative).
+        if (event.fee !== undefined && (event.amount0 < 0n || event.amount1 < 0n)) {
+          const back = pool.feeBack ?? pool.fee;
+          if (event.amount0 < 0n) this.setFee(pool, event.fee, back);
+          else this.setFee(pool, pool.fee, event.fee);
+        }
         return true;
 
       case "mint":
@@ -149,6 +182,11 @@ export class Book {
         pool.positionsBlock = event.block;
         if (pool.ticks) movePosition(pool, event);
         if (event.lower > pool.tick || pool.tick >= event.upper) return false;
+        // The liquidity we hold may be newer than this event (read from the chain a block or
+        // two ahead of the events, or while catching up): then it already counts it.
+        if (event.block < pool.asOfBlock || (event.block === pool.asOfBlock && event.index <= pool.asOfIndex)) return true;
+        pool.asOfBlock = event.block;
+        pool.asOfIndex = event.index;
         pool.liquidity += event.kind === "mint" ? event.amount : -event.amount;
         if (pool.liquidity < 0n) pool.liquidity = 0n;
         setV3Floats(pool);

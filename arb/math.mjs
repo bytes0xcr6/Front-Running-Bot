@@ -111,7 +111,9 @@ const MAX_STEPS = 60;
  * marks the pool with `wantsTicks`.
  */
 export function v3Swap(pool, zeroForOne, amountIn) {
-  const { fee, spacing, ticks } = pool;
+  const { spacing, ticks } = pool;
+  const fee = zeroForOne || pool.feeBack === undefined ? pool.fee : pool.feeBack; // only V4 pools have two
+
   let { sqrtPrice, liquidity, tick } = pool;
   let remaining = amountIn;
   let out = 0n;
@@ -201,7 +203,9 @@ export function v3Room(pool, zeroForOne) {
 export function feeKeep(pool) {
   if (pool.keepOfFee !== pool.fee || pool.keep === undefined) {
     pool.keepOfFee = pool.fee;
-    pool.keep = 1 - Number(pool.fee) / Number(FEE_UNITS);
+    // With one fee each way (V4), the lower: an estimate must never fall short of the exact figure.
+    const fee = pool.feeBack !== undefined && pool.feeBack < pool.fee ? pool.feeBack : pool.fee;
+    pool.keep = 1 - Number(fee) / Number(FEE_UNITS);
   }
   return pool.keep;
 }

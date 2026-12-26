@@ -12,6 +12,9 @@
 // hop less). `tipShare` is the part of the expected profit offered to be ordered
 // first; where losing costs nothing (relays) the going rate is high.
 //
+// `v4` is Uniswap V4 on the chain: its PoolManager, the one contract that holds
+// every V4 pool, and its PositionManager, which is asked what a pool is made of.
+//
 // `settleMs` is how long to wait for more events of a block before acting on
 // those that arrived: the longest pause seen between events of the same block
 // in 99 blocks out of 100, measured on the public WebSocket nodes. Acting on
@@ -23,6 +26,7 @@ const token = (symbol, decimals, stable = false) => ({ symbol, decimals, stable 
 export const CHAINS = {
   ethereum: {
     id: 1,
+    v4: { manager: "0x000000000004444c5dc75cb358380d2e3de08a90", positions: "0xbd216513d74c8cf14cf4747e6aaa6420ff64ee9e" },
     http: "https://eth.drpc.org",
     ws: "wss://ethereum-rpc.publicnode.com",
     logChunk: 20,
@@ -44,6 +48,7 @@ export const CHAINS = {
   },
   bsc: {
     id: 56,
+    v4: { manager: "0x28e2ea090877bf75740558f6bfb36a5ffee9e9df", positions: "0x7a4a5c919ae2541aed11041a1aeee68f1287f95b" },
     http: "https://bsc.blockrazor.xyz",
     ws: "wss://bsc-rpc.publicnode.com",
     logChunk: 20,
@@ -64,6 +69,7 @@ export const CHAINS = {
   },
   base: {
     id: 8453,
+    v4: { manager: "0x498581ff718922c3f8e6a244956af099b2652b2b", positions: "0x7c5f5a4bbd8fd63184577525326123b519429bdc" },
     http: ["https://base.gateway.tenderly.co", "https://base.drpc.org", "https://1rpc.io/base"],
     ws: "wss://base.drpc.org",
     logChunk: 100,
@@ -78,6 +84,7 @@ export const CHAINS = {
   },
   arbitrum: {
     id: 42161,
+    v4: { manager: "0x360e68faccca8ca495c1b759fd9eee466db9fb32", positions: "0xd88f38f930b7952f2db2432cb002e7abbf3dd869" },
     http: "https://arb1.arbitrum.io/rpc",
     ws: "wss://arbitrum-one-rpc.publicnode.com",
     logChunk: 200,
@@ -94,6 +101,7 @@ export const CHAINS = {
   },
   optimism: {
     id: 10,
+    v4: { manager: "0x9a13f98cb987694c9f086b1f5eb990eea8264ec3", positions: "0x3c3ea4b57a46241e54610e5f022e5c45859a1017" },
     http: "https://mainnet.optimism.io",
     ws: "wss://optimism-rpc.publicnode.com",
     logChunk: 100,
@@ -110,6 +118,7 @@ export const CHAINS = {
   },
   polygon: {
     id: 137,
+    v4: { manager: "0x67366782805870060151383f4bbff9dab53e5cd6", positions: "0x1ec2ebf4f37e7363fdfe3551602425af0b3ceef9" },
     http: "https://polygon.gateway.tenderly.co",
     ws: "wss://polygon-bor-rpc.publicnode.com",
     logChunk: 100,
@@ -126,6 +135,7 @@ export const CHAINS = {
   },
   avalanche: {
     id: 43114,
+    v4: { manager: "0x06380c0e0912312b5150364b9dc4542ba0dbbc85", positions: "0xb74b1f14d2754acfcbbe1a221023a5cf50ab8acd" },
     http: "https://api.avax.network/ext/bc/C/rpc",
     ws: "wss://avalanche-c-chain-rpc.publicnode.com",
     logChunk: 40,
@@ -164,6 +174,7 @@ export const CHAINS = {
   },
   unichain: {
     id: 130,
+    v4: { manager: "0x1f98400000000000000000000000000000000004", positions: "0x4529a01c7a0410167c5740c487a8de60232617bf" },
     http: "https://mainnet.unichain.org",
     ws: "wss://unichain-rpc.publicnode.com",
     logChunk: 200,
@@ -179,6 +190,7 @@ export const CHAINS = {
   // with npm run check:chains; none of them has been measured for long.
   monad: {
     id: 143,
+    v4: { manager: "0x188d586ddcf52439676ca21a244753fa19f9ea8e", positions: "0x5b7ec4a94ff9bedb700fb82ab09d5846972f4016" },
     http: ["https://rpc2.monad.xyz", "https://monad-rpc.huginn.tech", "https://monad-mainnet-rpc.spidernode.net"],
     ws: "wss://rpc.monad.xyz",
     logChunk: 500,
@@ -192,6 +204,7 @@ export const CHAINS = {
   },
   hyperevm: {
     id: 999,
+    v4: { manager: "0x12d4fd9c5dedd00ab8a0bce2cf0167bbf94b6b1f", positions: "0x0d7ab5b3db668128aff6f70c4ebc71d7d4da9bf9" },
     http: ["https://rpc.hyperliquid.xyz/evm", "https://rpc.hypurrscan.io", "https://hyperliquid-json-rpc.stakely.io"],
     ws: "wss://hyperliquid.drpc.org",
     logChunk: 500,
@@ -205,6 +218,7 @@ export const CHAINS = {
   },
   robinhood: {
     id: 4663,
+    v4: { manager: "0x8366a39cc670b4001a1121b8f6a443a643e40951", positions: "0x58daec3116aae6d93017baaea7749052e8a04fa7" },
     http: ["https://rpc-robinhood.blockmachine.io", "https://robinhood.api.pocket.network"],
     ws: "wss://robinhood-rpc.publicnode.com",
     logChunk: 1000,
@@ -245,6 +259,7 @@ export const CHAINS = {
   },
   xlayer: {
     id: 196,
+    v4: { manager: "0x360e68faccca8ca495c1b759fd9eee466db9fb32", positions: "0xcf1eafc6928dc385a342e7c6491d371d2871458b" },
     http: ["https://xlayerrpc.okx.com", "https://rpc.xlayer.tech", "https://xlayer.drpc.org"],
     ws: "wss://xlayer.drpc.org",
     logChunk: 100,
@@ -259,6 +274,7 @@ export const CHAINS = {
   },
   arc: {
     id: 5042,
+    v4: { manager: "0x8366a39cc670b4001a1121b8f6a443a643e40951", positions: "0x6049c9a0e26405c0985f9e3685c87d0ae917f82b" },
     http: ["https://rpc.mainnet.arc.io", "https://rpc.quicknode.mainnet.arc.io", "https://rpc-arc.blockmachine.io"],
     ws: "wss://rpc.mainnet.arc.io",
     logChunk: 2000,
@@ -270,6 +286,7 @@ export const CHAINS = {
   },
   ink: {
     id: 57073,
+    v4: { manager: "0x360e68faccca8ca495c1b759fd9eee466db9fb32", positions: "0x1b35d13a2e2528f192637f14b05f0dc0e7deb566" },
     http: ["https://rpc-qnd.inkonchain.com", "https://rpc-gel.inkonchain.com"],
     ws: "wss://ink-rpc.publicnode.com",
     logChunk: 1000,
@@ -311,6 +328,7 @@ export const CHAINS = {
   },
   celo: {
     id: 42220,
+    v4: { manager: "0x288dc841a52fca2707c6947b3a777c5e56cd87bc", positions: "0xf7965f3981e4d5bc383bfbcb61501763e9068ca9" },
     http: "https://forno.celo.org",
     ws: "wss://forno.celo.org/ws",
     logChunk: 2000,
@@ -414,6 +432,7 @@ export const CHAINS = {
   },
   worldchain: {
     id: 480,
+    v4: { manager: "0xb1860d529182ac3bc1f51fa2abd56662b7d13f33", positions: "0xc585e0f504613b5fbf874f21af14c65260fb41fa" },
     http: "https://worldchain-mainnet.g.alchemy.com/public",
     ws: "wss://worldchain-mainnet.g.alchemy.com/public",
     logChunk: 50,

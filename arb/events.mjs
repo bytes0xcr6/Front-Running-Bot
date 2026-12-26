@@ -13,6 +13,10 @@ export const TOPIC = {
   pancakeV3Swap: toEventSelector("Swap(address,address,int256,int256,uint160,uint128,int24,uint128,uint128)"),
   v3Mint: toEventSelector("Mint(address,address,int24,int24,uint128,uint256,uint256)"),
   v3Burn: toEventSelector("Burn(address,int24,int24,uint128,uint256,uint256)"),
+  // Uniswap V4: one PoolManager per chain holds every pool and emits their events, each naming its pool by id
+  v4Swap: toEventSelector("Swap(bytes32,address,int128,int128,uint160,uint128,int24,uint24)"),
+  v4Liquidity: toEventSelector("ModifyLiquidity(bytes32,address,int24,int24,int256,bytes32)"),
+  v4Initialize: toEventSelector("Initialize(bytes32,address,address,uint24,int24,address,uint160,int24)"),
 };
 
 export const ALL_TOPICS = Object.values(TOPIC);
@@ -26,13 +30,22 @@ const KIND = {
   [TOPIC.pancakeV3Swap]: "v3swap",
   [TOPIC.v3Mint]: "mint",
   [TOPIC.v3Burn]: "burn",
+  [TOPIC.v4Swap]: "v4swap",
+  [TOPIC.v4Liquidity]: "v4liquidity",
+  [TOPIC.v4Initialize]: "v4init",
 };
 
 const word = (data, i) => BigInt("0x" + data.slice(2 + i * 64, 66 + i * 64));
 const signed = (data, i) => BigInt.asIntN(256, word(data, i));
 const tickOf = (hex) => Number(BigInt.asIntN(24, BigInt(hex)));
 
-/** Turns a raw log into a small object, or null if it is not one of ours. */
+const addressOf = (topic) => "0x" + topic.slice(26);
+
+/**
+ * Turns a raw log into a small object, or null if it is not one of ours.
+ * Events of Uniswap V4 pools carry `id`, the pool they are about: the log's
+ * address is the PoolManager, the same for all of them.
+ */
 export function decode(log) {
   const kind = KIND[log.topics[0]];
   const d = log.data;
@@ -62,6 +75,40 @@ export function decode(log) {
         return { kind, lower: tickOf(log.topics[2]), upper: tickOf(log.topics[3]), amount: word(d, 1) };
       case "burn":
         return { kind, lower: tickOf(log.topics[2]), upper: tickOf(log.topics[3]), amount: word(d, 0) };
+      case "v4swap":
+        // Amounts are the trader's: what they paid is negative. The fee is the one this swap was charged.
+        return {
+          kind: "v3swap",
+          id: log.topics[1],
+          amount0: signed(d, 0),
+          amount1: signed(d, 1),
+          sqrtPrice: word(d, 2),
+          liquidity: word(d, 3),
+          tick: Number(BigInt.asIntN(24, word(d, 4))),
+          fee: word(d, 5),
+        };
+      case "v4liquidity": {
+        const change = signed(d, 2);
+        return {
+          kind: change < 0n ? "burn" : "mint",
+          id: log.topics[1],
+          lower: Number(BigInt.asIntN(24, word(d, 0))),
+          upper: Number(BigInt.asIntN(24, word(d, 1))),
+          amount: change < 0n ? -change : change,
+        };
+      }
+      case "v4init":
+        return {
+          kind,
+          id: log.topics[1],
+          key: {
+            currency0: addressOf(log.topics[2]),
+            currency1: addressOf(log.topics[3]),
+            fee: word(d, 0),
+            spacing: Number(BigInt.asIntN(24, word(d, 1))),
+            hooks: "0x" + d.slice(2 + 2 * 64 + 24, 2 + 3 * 64),
+          },
+        };
     }
   } catch {
     // Malformed data from a contract that only looks like a pool.

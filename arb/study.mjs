@@ -29,7 +29,7 @@ export function pace(o) {
  *          how (`how`) and how fast (`pace`); and what the closing arbitrages made
  */
 export function census(capture, chain, positions, { minNetUsd = 0.005 } = {}) {
-  const book = new Book();
+  const book = new Book({ v4: chain.v4?.manager });
   const engine = new Engine(book, chain, { minNetUsd });
   engine.gasPrice = BigInt(capture.gasPrice);
 

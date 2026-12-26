@@ -63,3 +63,31 @@ contract NoReturnToken {
         balanceOf[to] += amount;
     }
 }
+
+/// A wrapped native coin, like WETH. Tests may also `mint` it out of thin air.
+contract TestWrapped {
+    string public constant symbol = "WNATIVE";
+    uint8 public constant decimals = 18;
+    mapping(address => uint256) public balanceOf;
+
+    receive() external payable {}
+
+    function mint(address to, uint256 amount) external {
+        balanceOf[to] += amount;
+    }
+
+    function deposit() external payable {
+        balanceOf[msg.sender] += msg.value;
+    }
+
+    function withdraw(uint256 amount) external {
+        balanceOf[msg.sender] -= amount;
+        payable(msg.sender).transfer(amount);
+    }
+
+    function transfer(address to, uint256 amount) external returns (bool) {
+        balanceOf[msg.sender] -= amount;
+        balanceOf[to] += amount;
+        return true;
+    }
+}

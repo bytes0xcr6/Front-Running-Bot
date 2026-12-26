@@ -33,7 +33,9 @@ export class Bot {
     this.maxRehearsals = maxRehearsals;
     this.multicall = multicall;
     this.alsoOnNewest = alsoOnNewest;
-    this.book = new Book();
+    this.book = new Book({ v4: chain.v4?.manager });
+    // What the loader needs to describe the chain's Uniswap V4 pools (see loader.mjs).
+    this.v4 = chain.v4 && { ...chain.v4, native: chain.native, keys: { get: (id) => this.book.pools.get(id)?.key } };
     this.engine = new Engine(this.book, chain, { minNetUsd });
     this.benched = []; // pools set aside because their trades keep failing, oldest first
     this.block = 0; // the newest block whose events we have seen
@@ -109,9 +111,9 @@ export class Bot {
   async readFees(pools = [...this.book.pools.values()].filter((pool) => pool.v3), atLeastBlock = 0) {
     try {
       const changes = await readFees(this.rpc, pools, this.multicall, atLeastBlock);
-      for (const [pool, fee] of changes) {
-        this.book.setFee(pool, fee);
-        pool.feeMoves = true;
+      for (const [pool, fee, feeBack] of changes) {
+        this.book.setFee(pool, fee, feeBack);
+        if (!pool.v4) pool.feeMoves = true; // a V4 pool reports its fee with every swap
       }
       this.stats.feeChanges = (this.stats.feeChanges ?? 0) + changes.length;
       return changes.length;
@@ -154,7 +156,7 @@ export class Bot {
    */
   async learn(addresses) {
     if (addresses.length === 0) return [];
-    const described = await describePools(this.rpc, addresses, this.multicall);
+    const described = await describePools(this.rpc, addresses, this.multicall, this.v4);
     const ready = [];
     for (const address of addresses) {
       this.onPool?.(address, described.get(address));
@@ -210,7 +212,7 @@ export class Bot {
     const exact = result.profit === candidate.profit;
     for (const { pool } of candidate.cycle) {
       pool.strikes = 0;
-      if (exact) pool.proven = true;
+      if (exact && !pool.hooked) pool.proven = true; // a hook can change its mind: always rehearse through it
     }
     const profitUsd = this.engine.usd(candidate.base, result.profit);
     const gasUsd = result.gas

@@ -4,17 +4,35 @@ import { concatHex, decodeAbiParameters, decodeErrorResult, decodeFunctionResult
 
 export const artifact = JSON.parse(readFileSync(new URL("./ArbExecutor.json", import.meta.url), "utf8"));
 
-/** The 44 bytes per hop that ArbExecutor.execute expects. */
+/**
+ * The path ArbExecutor.execute expects: 44 bytes per hop, and 23 more for a
+ * Uniswap V4 pool, which has no address: it is named by its PoolManager and
+ * by what it is made of.
+ */
 export function encodePath(cycle) {
   return concatHex(
-    cycle.flatMap(({ pool, zeroForOne }) => [
-      pool.address,
-      zeroForOne ? pool.token0 : pool.token1,
-      numberToHex((zeroForOne ? 1 : 0) | (pool.v3 ? 2 : 0), { size: 1 }),
-      // A V2 pair is traded with this fee. A V3 pool charges its own: there it only tells
-      // the contract's `attempt` what to expect.
-      numberToHex(pool.fee ?? 0n, { size: 3 }),
-    ]),
+    cycle.flatMap(({ pool, zeroForOne }) => {
+      const tokenIn = zeroForOne ? pool.token0 : pool.token1;
+      const direction = zeroForOne ? 1 : 0;
+      if (pool.v4) {
+        return [
+          pool.manager,
+          tokenIn, // the wrapped token when the pool holds the native coin itself (flag 8)
+          numberToHex(direction | 4 | (pool.native ? 8 : 0), { size: 1 }),
+          numberToHex(pool.keyFee, { size: 3 }),
+          pool.hooks,
+          numberToHex(pool.spacing, { size: 3 }),
+        ];
+      }
+      return [
+        pool.address,
+        tokenIn,
+        numberToHex(direction | (pool.v3 ? 2 : 0), { size: 1 }),
+        // A V2 pair is traded with this fee. A V3 pool charges its own: there it only tells
+        // the contract's `attempt` what to expect.
+        numberToHex(pool.fee ?? 0n, { size: 3 }),
+      ];
+    }),
   );
 }
 
