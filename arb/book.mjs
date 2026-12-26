@@ -4,6 +4,7 @@ import { decode } from "./events.mjs";
 import { lastAtOrBelow, v2ImpliedFee } from "./math.mjs";
 
 const NONE = [];
+const STRAY = 10_000n; // input on the side that pays out is ignored when it is this many times smaller
 
 // Every pool is given the same fields in the same order, whatever its kind, so
 // that the engine reads them all equally fast (it looks at millions of cycles).
@@ -116,12 +117,19 @@ export class Book {
         // A V2 pair emits Sync and then Swap. Together they tell the reserves
         // around the swap, and so the highest fee the pair can be charging.
         if (pool.v3 || pool.syncIndex !== event.index - 1) return false;
-        const oneWay = event.in0 > 0n !== event.in1 > 0n;
-        if (!oneWay) return false;
+        // A pair counts as input whatever it holds above its reserves, so a few
+        // stray units of the token going out show up as input too. Take them off
+        // what went out: the fee worked out is still one the pair cannot exceed.
+        let { in0, in1, out0, out1 } = event;
+        if (in0 > 0n && in1 > 0n) {
+          if (in1 * STRAY < out1) [in1, out1] = [0n, out1 - in1];
+          else if (in0 * STRAY < out0) [in0, out0] = [0n, out0 - in0];
+          else return false; // paid in both tokens: says little about the fee
+        }
         const fee =
-          event.in0 > 0n
-            ? v2ImpliedFee(event.in0, event.out1, pool.reserve0, pool.reserve1, event.feeLeavesPool)
-            : v2ImpliedFee(event.in1, event.out0, pool.reserve1, pool.reserve0, event.feeLeavesPool);
+          in0 > 0n
+            ? v2ImpliedFee(in0, out1, pool.reserve0, pool.reserve1, event.feeLeavesPool)
+            : v2ImpliedFee(in1, out0, pool.reserve1, pool.reserve0, event.feeLeavesPool);
         if (fee === null || (pool.fee != null && fee >= pool.fee)) return false; // the Sync already reported the price
         pool.fee = fee; // a new or lower fee changes what the pair is worth to us
         return true;

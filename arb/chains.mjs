@@ -1,5 +1,6 @@
 // Settings per chain. The RPC endpoints are public ones that work without an
-// account; set RPC_HTTP and RPC_WS to use your own (faster) node.
+// account; set RPC_HTTP and RPC_WS to use your own (faster) node. `http` may
+// list several nodes: the next one takes over when one says it is busy.
 //
 // `bases` are the tokens a cycle may start and end in, so profit is always
 // taken in one of them. `stable` ones count as one dollar; the others are
@@ -45,7 +46,7 @@ export const CHAINS = {
   },
   base: {
     id: 8453,
-    http: "https://base.drpc.org",
+    http: ["https://base.gateway.tenderly.co", "https://base.drpc.org", "https://1rpc.io/base"],
     ws: "wss://base.drpc.org",
     logChunk: 100,
     blockSeconds: 0.2,

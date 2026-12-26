@@ -206,6 +206,24 @@ describe("the book of pools", () => {
     assert.equal(usable(pool), true);
   });
 
+  test("learns the fee from a swap that carries stray units of the token it pays out", () => {
+    // Real pairs hold a little more than their reserves (somebody sent them dust): the
+    // pair then reports it as input, next to the real input (seen on Uniswap V2 WETH/USDT).
+    const book = new Book();
+    const pair = address(2);
+    const pool = book.add(pair, { ...v2Meta(W, X, 1000n * E18, 1000n * E18), fee: null });
+    const out = v2Out(E18, pool.reserve0, pool.reserve1, 3000n);
+    book.apply(sync(pair, pool.reserve0 + E18, pool.reserve1 - out + 130n, 1));
+    assert.equal(book.apply(swap(pair, E18, 130n, 0n, out, 1)), pool);
+    assert.ok(pool.fee >= 3000n && pool.fee <= 3003n, `fee read as ${pool.fee}`);
+
+    // Paid for in both tokens in earnest: nothing to learn.
+    const other = book.add(address(3), { ...v2Meta(W, X, 1000n * E18, 1000n * E18), fee: null });
+    book.apply(sync(address(3), 1001n * E18, 1000n * E18, 1));
+    assert.equal(book.apply(swap(address(3), E18, E18 / 2n, 0n, E18, 1)), null);
+    assert.equal(other.fee, null);
+  });
+
   test("keeps events of pools it does not know yet and applies them once it does", () => {
     const book = new Book();
     const pair = address(7);

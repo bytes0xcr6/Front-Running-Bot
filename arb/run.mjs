@@ -17,7 +17,7 @@ import { CHAINS } from "./chains.mjs";
 import { ALL_TOPICS } from "./events.mjs";
 import { Capture } from "./capture.mjs";
 import { rehearse } from "./executor.mjs";
-import { fetchLogs, httpRpc, watchBlocks } from "./node.mjs";
+import { endpoints, fetchLogs, httpRpc, watchBlocks } from "./node.mjs";
 import { sendTrade } from "./send.mjs";
 
 const args = process.argv.slice(2);
@@ -31,8 +31,8 @@ if (!chain) {
 const env = process.env;
 const minNetUsd = Number(env.MIN_NET_USD ?? 0.02);
 const tipShare = Number(env.TIP_SHARE ?? 0.3);
-const httpUrl = env.RPC_HTTP ?? chain.http;
-const rpc = httpRpc(httpUrl);
+const httpUrls = endpoints(env.RPC_HTTP ?? chain.http); // several nodes: the next one takes over when one is busy
+const rpc = httpRpc(httpUrls);
 
 // In a dry run there is no contract and no key: the node is asked to pretend
 // the contract exists at this address, owned by this (unused) account.
@@ -48,7 +48,7 @@ if (live) {
     process.exit(1);
   }
   const operator = privateKeyToAccount(env.PRIVATE_KEY);
-  wallet = createWalletClient({ account: operator, transport: http(env.RPC_SEND ?? httpUrl) });
+  wallet = createWalletClient({ account: operator, transport: http(env.RPC_SEND ?? httpUrls[0]) });
   account = { executor: env.EXECUTOR.toLowerCase(), from: operator.address.toLowerCase(), pretend: false };
   if ((await rpc("eth_getCode", [account.executor, "latest"])).length <= 2) {
     console.error(`No contract at ${account.executor} on ${name}. Deploy it first: npm run arb:deploy ${name}`);
@@ -56,7 +56,7 @@ if (live) {
   }
 }
 
-const bot = new Bot(rpc, chain, account, { minNetUsd });
+const bot = new Bot(rpc, chain, account, { minNetUsd, alsoOnNewest: live });
 // Why a trade the bot liked was turned down by the node. Trades are rehearsed
 // on the block the bot was looking at, so a refusal means the bot had the pools
 // wrong (a token that taxes transfers, a fee it did not know...). With a node
@@ -70,6 +70,10 @@ bot.onReject = (c, why, result) => {
   if (result?.have !== undefined) entry.shortPpm = Number(((c.amountIn + c.profit - result.have) * 1_000_000n) / (c.amountIn + c.profit));
   if (env.DEBUG) say(`rejected ($${c.netUsd.toFixed(3)} expected): ${why}`);
   if (why.startsWith("pays")) return record(entry);
+  if (result?.gone) {
+    verdicts.tooLate++;
+    return record(entry);
+  }
   if (live || result?.block !== "latest") {
     verdicts.misjudged++;
     return record(entry);
@@ -194,8 +198,8 @@ if (!live) {
 
 const summary = () => {
   const s = bot.stats;
-  const why = verdicts.tooLate ? ` (${verdicts.tooLate} of them taken by someone faster)` : "";
-  say(`${blocksSeen} blocks, ${s.logs} events, ${bot.book.pools.size} pools, ${s.candidates} candidates, ${s.confirmed} confirmed, ${s.failed} refused by the node${why}`);
+  const late = verdicts.tooLate ? `, ${verdicts.tooLate} taken by someone faster` : "";
+  say(`${blocksSeen} blocks, ${s.logs} events, ${bot.book.pools.size} pools, ${s.candidates} candidates, ${s.confirmed} confirmed, ${s.failed} refused by the node${late}`);
 };
 setInterval(summary, 60_000).unref();
 for (const signal of ["SIGINT", "SIGTERM"]) {

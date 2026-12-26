@@ -43,6 +43,13 @@ const OWNER = 1;
 const OPERATOR = 2;
 const MILLION = 1_000_000n;
 
+// Public nodes that let a chain be copied (they answer questions about its state quickly enough).
+const COPY_FROM = {
+  ethereum: "https://eth.drpc.org",
+  bsc: "https://bsc-dataseed.bnbchain.org",
+  base: "https://mainnet.base.org",
+};
+
 for (const [name, markets] of Object.entries(MARKETS)) {
   const skip = wanted.includes("all") || wanted.includes(name) ? false : `set FORK=${name} or run npm run test:fork`;
 
@@ -54,7 +61,7 @@ for (const [name, markets] of Object.entries(MARKETS)) {
 
     const setUp = async () => {
       if (chain) return;
-      chain = await startChain({ forkUrl: process.env[`FORK_RPC_${name.toUpperCase()}`] ?? settings.http });
+      chain = await startChain({ forkUrl: process.env[`FORK_RPC_${name.toUpperCase()}`] ?? COPY_FROM[name] });
       executor = await chain.deploy(contracts().executor, [chain.addresses[OWNER], chain.addresses[OPERATOR]]);
       // Give the trader plenty of the wrapped native coin (sending coins to the wrapper wraps them).
       await chain.rpc("anvil_setBalance", [chain.addresses[0], "0x" + (10n ** 24n).toString(16)]);

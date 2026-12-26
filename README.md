@@ -33,10 +33,10 @@ Chains: `ethereum`, `bsc`, `base`, `arbitrum`, `optimism`, `polygon`, `avalanche
 No key, no contract and no money are needed. The bot follows the chain, and for every trade it would make it asks the node to rehearse it against the real pools:
 
 ```
-[11:30:12] base dry run: 442 pools known after 3566 ms, min profit $0.005
-[11:31:02] #75471429 +$0.0217 in USDC (gas $0.0072) 0x4760b87b>0x4b5091f0, 140 ms after the events arrived
-[11:31:02] base opportunity of $0.0217 lasted 0.0 s (0 blocks)
-[11:31:12] base 253 blocks, 1386 events, 510 pools, 5 candidates, 1 confirmed, 4 failed rehearsals (1 taken by someone faster, 3 misjudged)
+[12:25:28] base dry run: 420 pools known after 2500 ms, min profit $0.005
+[12:26:35] base #75488100 +$0.088 in USDC (gas $0.0057) 0xff8626(v3) > 0xfa3d38(v3), 245 ms after the events arrived
+[12:26:36] base opportunity of $0.088 lasted 0.0 s (0 blocks)
+[12:33:28] base 1923 blocks, 9680 events, 706 pools, 18 candidates, 9 confirmed, 6 refused by the node
 ```
 
 "Lasted 0 blocks" is the important part: somebody else took it in the very next block. Set `ARB_LOG=arb.jsonl` to keep one line per opportunity and add them up.
@@ -47,7 +47,7 @@ No key, no contract and no money are needed. The bot follows the chain, and for 
 2. **Keep the book.** `arb/book.mjs` holds every pool's reserves or price, liquidity and fee. V2 fees differ between exchanges, so each pair's fee is learnt from its own swaps. Some V3 style pools change their fee from block to block (Aerodrome Slipstream): those are read again before trading.
 3. **Search.** When a pool changes, `arb/engine.mjs` looks at the cycles of two and three pools that go through it and start and end in a base token (the wrapped native coin or a stablecoin). `arb/cycles.mjs` sizes each one: a formula gives the best amount for simple pools, and a search refines it when the trade crosses V3 ticks.
 4. **Exact math.** `arb/math.mjs` repeats the pools' own integer arithmetic, including a V3 swap step by step across ticks, so the predicted profit is the real one to the last unit. Ticks are loaded the first time a paying trade needs them and kept current from events.
-5. **Rehearse.** Before anything is sent, the node runs the trade against the current state (`eth_call`). A trade that fails the rehearsal is dropped; pools that keep failing (tokens that tax transfers, for instance) are set aside for ten minutes.
+5. **Rehearse.** Before anything is sent, the node runs the trade (`eth_call`) on the block the bot has seen, so the answer is about the same market the bot worked on. A trade that fails the rehearsal is dropped; pools that keep failing (tokens that tax transfers, for instance) are set aside for ten minutes. In live mode the trade must also still be there on the node's newest block, or it is not sent.
 6. **Execute** (`--live` only). One transaction to the `ArbExecutor` contract, which borrows the first token from the first pool, swaps along the cycle, repays, and sends the profit to the owner. If the cycle does not end with more than it started, the whole transaction reverts and only gas is lost.
 
 The bot never looks at pending transactions. It reacts to what is already confirmed.
@@ -85,6 +85,8 @@ Only after the simulation shows opportunities that last. You will lose the gas o
    npm start base -- --live
    ```
 
+`RPC_HTTP` can list several nodes separated by commas: the next one takes over when one is unreachable or says it is being asked too much.
+
 Settings: `MIN_NET_USD` (smallest profit after gas worth sending, default 0.02), `TIP_SHARE` (share of the expected profit offered as priority fee, default 0.3), `RPC_SEND` (where to send transactions, for instance a private relay, so they are not seen before they are included).
 
 Risks you take in live mode: gas spent on reverted transactions; bugs in the contract or the bot; tokens that behave unexpectedly; your keys. Trading may be regulated where you live. Nothing here is financial advice.
@@ -100,6 +102,7 @@ npm test
 | `test/arb.e2e.test.mjs` | On a local chain with the real Uniswap V2 and V3 contracts: the bot finds each kind of cycle, the profit received equals the profit predicted to the last unit (also across several V3 ticks), live sending and the deploy script work, and the contract resists hostile pools and a stolen key. |
 | `test/arb.unit.test.mjs` | The pool math, fee learning, sizing and the engine's choices. |
 | `test/arb.replay.test.mjs` | A recording of the real Base market always produces the same trades. |
+| `test/arb.node.test.mjs` | The connection: moving to another node when one is busy, and following blocks by polling. |
 | `test/detector.test.js` | The sandwich detector, on swaps recorded from BSC. |
 
 ```
@@ -108,17 +111,46 @@ npm run test:fork
 
 Copies Ethereum, BSC and Base as they are right now (needs network), has a trader move a real pool, and checks that the bot closes the gap between real pools (Uniswap, PancakeSwap, Aerodrome) with the exact profit it predicted. Use `FORK=base` for one chain and `FORK_RPC_BASE=https://...` for a node of your own.
 
-`npm run check:chains` checks that every chain's public nodes answer.
+`npm run check:chains` checks that every chain's public nodes answer and can do what the bot asks of them.
+
+Results on 26 December 2026: `npm test` 64 of 64; copies of Ethereum 4 of 4, BSC 2 of 2, Base 4 of 4, each with the profit received equal to the profit predicted.
 
 ## Measurements
 
-MEASUREMENTS
+All ten chains at once for ten and a half minutes, free public nodes, any trade that leaves more than half a cent after gas (26 December 2026):
+
+| Chain | Blocks | Pools met | Trades the node confirmed | Their sum | Biggest | Refused by the node |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Base | 2469 | 747 | 11 | $0.43 | $0.13 | 6 |
+| BSC | 1353 | 3127 | 0 | | | 51 |
+| Arbitrum | 393 | 123 | 0 | | | 6 |
+| Optimism | 108 | 91 | 0 | | | 2 |
+| Polygon | 323 | 164 | 0 | | | 0 |
+| Ethereum | 51 | 496 | 0 | | | 0 |
+| Avalanche, Sonic, Linea, Unichain | 95 | 78 | 0 | | | 0 |
+
+- **Every one of the 11 trades was gone at the next look**, within the same block or the one after. From the events arriving to a rehearsed trade the bot took about 0.2 s, nearly all of it waiting for the public node; the bots that win are next to the block builder and take milliseconds.
+- Three earlier runs gave $0.78 in 25 minutes, $0.32 in 10 and $2.11 in 10 (of which $1.37 was a single trade on Ethereum that lasted one block).
+- The refusals are the node saying no to a trade the bot liked. Nearly all are tokens that tax or block their own transfers (all 51 on BSC); the rest are pools that raise their fee in the block of the trade. Nothing is lost on them: a refused trade is never sent.
+- A rough sample of what every bot together collected on these pools while this was built: about $75 an hour on BSC, $33 on Ethereum, $14 on Polygon and $7 on Base, with the three biggest bots taking 75% to 100% of it.
+
+So: the bot is correct and fast enough in its own code, and it does not make money from where it was measured. What is left to win is the distance to the chain, which is a matter of infrastructure and not of this code.
 
 ## Speed
 
 `npm run bench` replays a recording of the market through the decision code, with no network, and prints the time per block and a fingerprint of every trade proposed. The fingerprint must stay the same when the code is made faster. Record your own market with `ARB_CAPTURE=file.json.gz npm start base`.
 
-SPEED
+Time the bot takes to decide, over a whole recording (the same trades proposed before and after, checked trade by trade on recordings of all ten chains):
+
+| Recording | Before | After | |
+| --- | ---: | ---: | ---: |
+| BSC, 1274 blocks, 2759 pools | 16.4 s | 1.49 s | 11 times faster |
+| Base, 2664 blocks, 708 pools | 5.14 s | 0.50 s | 10 times faster |
+| Base, 900 blocks (the one in `test/fixtures`) | 0.70 s | 0.07 s | 10 times faster |
+| BSC, typical block | 7.7 ms | 0.75 ms | |
+| BSC, worst block | 151 ms | 12.5 ms | |
+
+What did it: looking at each cycle in floating point first and doing the exact integer math only for the few that can pay for their gas; not building any object or text key per cycle; and giving every pool the same shape in memory. What dominates now is the network: a round trip to the node costs a hundred times more than the decision.
 
 ## Sandwich detector
 
@@ -143,7 +175,7 @@ Sandwich in block 141570182, ZEC -> 0xa2bcde57c51225f0ce909cf9b962442d091d7777
 
 - Curve, Balancer, Uniswap V4 and Solidly stable pairs (different math).
 - Cycles of more than three pools, or across chains.
-- Tokens that tax transfers: the rehearsal rejects them, the bot does not predict them.
+- Tokens that tax transfers, and pools that change their fee within the block of a trade: the rehearsal rejects them, the bot does not predict them.
 - Anything with pending transactions.
 
 ## License

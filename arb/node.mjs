@@ -1,38 +1,52 @@
 // Connection to a chain's node: JSON-RPC over HTTP for questions, and a
 // stream of pool events grouped by block (WebSocket, or polling without one).
 
-/** JSON-RPC over HTTP. Retries network trouble, never a refusal by the node. */
-export function httpRpc(url, { retries = 3, timeoutMs = 15_000 } = {}) {
+/** The node addresses in a setting: one, several in a list, or several separated by commas. */
+export const endpoints = (setting) => [setting].flat().flatMap((url) => String(url).split(",")).map((url) => url.trim()).filter(Boolean);
+
+const BUSY = /too many|rate limit|limit exceeded|capacity/i; // how public nodes say "slow down"
+
+/**
+ * JSON-RPC over HTTP. Given several nodes, it uses the first and moves on to
+ * the next one when a node is unreachable or says it is being asked too much
+ * (free public nodes do, sooner or later). With no node left to try it waits
+ * and tries again. A refusal by the node (a revert, a bad request) is never
+ * retried.
+ */
+export function httpRpc(urls, { retries = 3, timeoutMs = 15_000 } = {}) {
+  const nodes = endpoints(urls);
   let id = 0;
+  let current = 0; // the node in use
   return async function rpc(method, params = []) {
-    for (let attempt = 0; ; attempt++) {
-      let reply;
+    let waits = 0;
+    for (let failures = 1; ; failures++) {
+      const node = current;
+      let trouble;
       try {
-        const response = await fetch(url, {
+        const response = await fetch(nodes[node], {
           method: "POST",
           headers: { "content-type": "application/json" },
           body: JSON.stringify({ jsonrpc: "2.0", id: ++id, method, params }),
           signal: AbortSignal.timeout(timeoutMs),
         });
         if (response.status === 429 || response.status >= 500) throw new Error("HTTP " + response.status);
-        reply = await response.json();
-      } catch (error) {
-        if (attempt >= retries) throw new Error(`${method}: ${error.message}`);
-        await sleep(250 * 2 ** attempt);
-        continue;
-      }
-      if (reply.error) {
-        // Public nodes report rate limits as ordinary errors: wait and try again.
-        if (/too many|rate limit|limit exceeded|capacity/i.test(reply.error.message ?? "") && attempt < retries) {
-          await sleep(500 * 2 ** attempt);
-          continue;
+        const reply = await response.json();
+        if (!reply.error) return reply.result;
+        if (!BUSY.test(reply.error.message ?? "")) {
+          const error = new Error(`${method}: ${reply.error.message}`);
+          error.code = reply.error.code;
+          error.data = reply.error.data;
+          throw Object.assign(error, { final: true });
         }
-        const error = new Error(`${method}: ${reply.error.message}`);
-        error.code = reply.error.code;
-        error.data = reply.error.data;
-        throw error;
+        trouble = reply.error.message;
+      } catch (error) {
+        if (error.final) throw error;
+        trouble = error.message;
       }
-      return reply.result;
+      if (current === node) current = (node + 1) % nodes.length; // unless another call already moved on
+      if (failures % nodes.length !== 0) continue; // another node is still untried
+      if (waits >= retries) throw new Error(`${method}: ${trouble}`);
+      await sleep(250 * 2 ** waits++);
     }
   };
 }

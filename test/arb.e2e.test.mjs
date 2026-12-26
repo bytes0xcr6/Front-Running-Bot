@@ -29,10 +29,10 @@ const balance = (token, holder) => chain.read(token, ABI.token, "balanceOf", [ho
 const blockNumber = async () => Number(await chain.client.getBlockNumber());
 
 /** A bot that has read every event since `fromBlock`. Returns it and what it confirmed last. */
-async function scan(fromBlock, { bases, minNetUsd = 0.01, upTo = Infinity } = {}) {
+async function scan(fromBlock, { bases, minNetUsd = 0.01, upTo = Infinity, alsoOnNewest = false } = {}) {
   const settings = { native: W, nativeUsdHint: 2000, bases: bases ?? { [W]: { symbol: "WETH", decimals: 18, stable: false } } };
   const account = { executor, from: chain.addresses[OPERATOR], pretend: false };
-  const bot = new Bot(chain.rpc, settings, account, { multicall: m.multicall, minNetUsd });
+  const bot = new Bot(chain.rpc, settings, account, { multicall: m.multicall, minNetUsd, alsoOnNewest });
   bot.engine.gasPrice = 1_000_000_000n;
   // Trades are rehearsed on the block they were found in: what counts is what the bot finds in the newest one.
   let confirmed = [];
@@ -183,6 +183,12 @@ describe("finds and executes arbitrage", () => {
     const now = await rehearse(chain.rpc, account, confirmed[0].cycle, confirmed[0].amountIn);
     assert.equal(now.error, "Unprofitable");
     assert.ok(now.reverted && now.have < now.needed);
+    // In live mode the bot asks about both blocks at once, and does not send what is already gone.
+    const careful = await scan(start, { upTo: seen, alsoOnNewest: true });
+    assert.equal(careful.confirmed.length, 0);
+    assert.equal(careful.bot.stats.gone, 1);
+    assert.equal(careful.bot.stats.failed, 0, "the bot was right about the pools: nothing is held against them");
+    assert.ok([...careful.bot.book.pools.values()].every((pool) => !pool.strikes));
     // A block the node does not have is not a revert: the caller can tell the two apart.
     const future = await rehearse(chain.rpc, account, confirmed[0].cycle, confirmed[0].amountIn, { block: seen + 1000, tries: 2, waitMs: 1 });
     assert.ok(future.error && !future.reverted);

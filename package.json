@@ -18,7 +18,7 @@
     "node": ">=22.9"
   },
   "author": "0xcr6",
-  "license": "ISC",
+  "license": "MIT",
   "dependencies": {
     "viem": "^2.58.15"
   },

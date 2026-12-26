@@ -1,0 +1,79 @@
+// The connection to the node: several HTTP nodes with one taking over from
+// another, and following blocks by polling.
+import assert from "node:assert/strict";
+import { createServer } from "node:http";
+import { after, describe, test } from "node:test";
+import { endpoints, httpRpc, watchBlocks } from "../arb/node.mjs";
+
+/** A local JSON-RPC node that answers with whatever `answer(request)` returns: { status } or a reply body. */
+async function fakeNode(answer) {
+  const seen = [];
+  const server = createServer((request, response) => {
+    let body = "";
+    request.on("data", (chunk) => (body += chunk));
+    request.on("end", () => {
+      const call = JSON.parse(body);
+      seen.push(call.method);
+      const reply = answer(call);
+      response.writeHead(reply.status ?? 200, { "content-type": "application/json" });
+      response.end(JSON.stringify({ jsonrpc: "2.0", id: call.id, ...reply }));
+    });
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  return { url: `http://127.0.0.1:${server.address().port}`, seen, close: () => server.close() };
+}
+
+describe("asking several nodes", () => {
+  const nodes = [];
+  const start = async (answer) => nodes[nodes.push(await fakeNode(answer)) - 1];
+  after(() => nodes.forEach((node) => node.close()));
+
+  test("reads one address, a list, or addresses separated by commas", () => {
+    assert.deepEqual(endpoints("https://a"), ["https://a"]);
+    assert.deepEqual(endpoints(["https://a", "https://b"]), ["https://a", "https://b"]);
+    assert.deepEqual(endpoints("https://a, https://b"), ["https://a", "https://b"]);
+  });
+
+  test("moves on to the next node when one is busy, and stays there", async () => {
+    const busy = await start(() => ({ status: 429 }));
+    const limited = await start(() => ({ error: { code: -32005, message: "rate limit exceeded" } }));
+    const fine = await start(() => ({ result: "0x10" }));
+    const rpc = httpRpc([busy.url, limited.url, fine.url]);
+    assert.equal(await rpc("eth_blockNumber"), "0x10");
+    assert.equal(await rpc("eth_blockNumber"), "0x10");
+    assert.deepEqual([busy.seen.length, limited.seen.length, fine.seen.length], [1, 1, 2]);
+  });
+
+  test("does not ask again, nor anybody else, when the node refuses the request itself", async () => {
+    const first = await start(() => ({ error: { code: 3, message: "execution reverted", data: "0x1234" } }));
+    const second = await start(() => ({ result: "0x1" }));
+    const rpc = httpRpc([first.url, second.url]);
+    await assert.rejects(rpc("eth_call", [{}]), (error) => error.data === "0x1234" && /eth_call: execution reverted/.test(error.message));
+    assert.deepEqual([first.seen.length, second.seen.length], [1, 0]);
+  });
+
+  test("gives up, saying why, when every node stays busy", async () => {
+    const busy = await start(() => ({ status: 429 }));
+    const rpc = httpRpc(busy.url, { retries: 1 });
+    await assert.rejects(rpc("eth_blockNumber"), /eth_blockNumber: HTTP 429/);
+    assert.equal(busy.seen.length, 2);
+  });
+});
+
+test("without a WebSocket, follows the chain by polling and hands blocks over in order", async () => {
+  let head = 100;
+  const log = (block, index) => ({ blockNumber: "0x" + block.toString(16), logIndex: "0x" + index.toString(16), address: "0xpool", topics: [] });
+  const rpc = async (method, params) => {
+    if (method === "eth_blockNumber") return "0x" + (head += 2).toString(16); // two new blocks per poll
+    const [from, to] = [Number(params[0].fromBlock), Number(params[0].toBlock)];
+    const logs = [];
+    for (let block = from; block <= to; block++) if (block % 2 === 0) logs.push(log(block, 0), log(block, 1)); // odd blocks are empty
+    return logs;
+  };
+  const got = [];
+  const stop = watchBlocks({ rpc, topics: [], pollMs: 5, onBlock: (number, logs) => got.push([number, logs.map((l) => Number(l.logIndex))]) });
+  while (got.length < 3) await new Promise((resolve) => setTimeout(resolve, 5));
+  stop();
+  // The first poll only finds where the chain is; then every block with events comes once, in order.
+  assert.deepEqual(got.slice(0, 3), [[104, [0, 1]], [106, [0, 1]], [108, [0, 1]]]);
+});

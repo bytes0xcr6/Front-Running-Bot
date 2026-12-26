@@ -17,20 +17,23 @@ export class Bot {
    * @param chain   chain settings (see chains.mjs)
    * @param account { executor, from, pretend }: the contract, the key that calls
    *                it, and whether to pretend the contract is deployed (dry run)
+   * @param options alsoOnNewest: a trade must also still work on the node's
+   *                newest block (for live mode: do not send what is already gone)
    */
-  constructor(rpc, chain, account, { minNetUsd = 0.01, maxRehearsals = 4, multicall } = {}) {
+  constructor(rpc, chain, account, { minNetUsd = 0.01, maxRehearsals = 4, multicall, alsoOnNewest = false } = {}) {
     this.rpc = rpc;
     this.chain = chain;
     this.account = account;
     this.minNetUsd = minNetUsd;
     this.maxRehearsals = maxRehearsals;
     this.multicall = multicall;
+    this.alsoOnNewest = alsoOnNewest;
     this.book = new Book();
     this.engine = new Engine(this.book, chain, { minNetUsd });
     this.benched = []; // pools set aside because their trades keep failing, oldest first
     this.block = 0; // the newest block whose events we have seen
     this.blockTags = true; // false once the node has shown it cannot rehearse on a given block
-    this.stats = { blocks: 0, logs: 0, candidates: 0, rehearsed: 0, confirmed: 0, failed: 0 };
+    this.stats = { blocks: 0, logs: 0, candidates: 0, rehearsed: 0, confirmed: 0, failed: 0, gone: 0 };
   }
 
   /** Applies a block's logs. Returns the confirmed trades, best first. */
@@ -160,10 +163,13 @@ export class Bot {
     this.stats.rehearsed++;
     const run = (block) => rehearse(this.rpc, this.account, candidate.cycle, candidate.amountIn, { block });
     if (!this.blockTags || this.block === 0) return [candidate, { ...(await run("latest")), block: "latest" }];
-    const result = await run(this.block);
+    // When the trade is going to be sent, it must also be there on the node's newest
+    // block: asked at the same time, so that it costs no extra wait.
+    const [result, now] = await Promise.all([run(this.block), this.alsoOnNewest ? run("latest") : null]);
     if (!result.error || result.reverted) {
       this.refusals = 0;
-      return [candidate, { ...result, block: this.block }];
+      if (!result.error && now?.error) return [candidate, { ...now, block: "latest", gone: true }];
+      return [candidate, { ...(now && !now.error ? now : result), block: this.block }];
     }
     if (++this.refusals >= 3) this.blockTags = false;
     return [candidate, { ...(await run("latest")), block: "latest" }];
@@ -174,6 +180,12 @@ export class Bot {
    * the node said it would fail or it would not pay for its gas.
    */
   #judge(candidate, result) {
+    if (result.gone) {
+      // The bot had it right, and somebody else took it in the meantime: nothing against the pools.
+      this.stats.gone++;
+      this.onReject?.(candidate, "gone by the node's newest block: " + result.error, result);
+      return null;
+    }
     if (result.error) {
       this.stats.failed++;
       this.#strike(candidate);
