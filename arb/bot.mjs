@@ -7,6 +7,7 @@ import { rehearse } from "./executor.mjs";
 
 const STRIKES_TO_BAN = 3;
 const BAN_MS = 10 * 60_000;
+const HOOK_BAN_MS = 6 * 3600_000; // a V4 pool whose hook would not let a trade through
 const TICKS_PER_BLOCK = 8; // V3 pools whose ticks are loaded in one go
 const TICKS_PAUSE_MS = 3000; // before asking again for the same pool
 const FEE_CHECK_MS = 60_000; // how often to read again the fee of a V3 pool whose fee has never moved
@@ -203,7 +204,7 @@ export class Bot {
     }
     if (result.error) {
       this.stats.failed++;
-      this.#strike(candidate);
+      this.#strike(candidate, result);
       this.onReject?.(candidate, result.error, result);
       return null;
     }
@@ -228,14 +229,28 @@ export class Bot {
   }
 
   /** A failed rehearsal counts against every pool in the cycle; three in a row bench a pool for a while. */
-  #strike(candidate) {
+  #strike(candidate, result = {}) {
+    // The PoolManager says a hook stopped the trade (many only let their own router through):
+    // that pool is set aside at once and for long, and nothing is held against the others.
+    const refused = /^(HookRefused|InvalidHookResponse)$/.test(result.error ?? "");
+    const hooked = candidate.cycle.filter(({ pool }) => pool.hooked);
+    if (refused && hooked.length > 0) {
+      for (const { pool } of hooked) this.#bench(pool, HOOK_BAN_MS);
+      return;
+    }
     for (const { pool } of candidate.cycle) {
       pool.proven = false;
-      if (++pool.strikes >= STRIKES_TO_BAN) {
-        pool.banned = true;
-        this.benched.push({ pool, until: Date.now() + BAN_MS });
-      }
+      // A pool with a hook that keeps failing is not worth asking again every ten minutes.
+      if (++pool.strikes >= STRIKES_TO_BAN) this.#bench(pool, pool.hooked ? HOOK_BAN_MS : BAN_MS);
     }
+  }
+
+  #bench(pool, ms) {
+    if (pool.banned) return;
+    pool.banned = true;
+    pool.proven = false;
+    this.benched.push({ pool, until: Date.now() + ms });
+    this.benched.sort((a, b) => a.until - b.until);
   }
 
   /** A trade through these pools failed on the chain itself: they are no longer taken on trust. */

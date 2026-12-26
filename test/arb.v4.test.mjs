@@ -210,8 +210,8 @@ describe("Uniswap V4", () => {
     const v3 = await m.v3Pool(W, X, units(100), units(100_000));
     const v4 = await m.v4Pool(W, X, units(100), units(104_000), { hooks: hook });
     const quick = [];
-    const { bot, confirmed } = await scan(start, { onQuick: (c) => quick.push(c) });
-    assert.equal(confirmed.length, 1);
+    const { bot, confirmed, rejected } = await scan(start, { onQuick: (c) => quick.push(c) });
+    assert.equal(confirmed.length, 1, rejected.join("; "));
     const pool = bot.book.pools.get(v4.id);
     assert.equal(pool.hooked, true);
     assert.equal(pool.proven, false, "an exact rehearsal does not make it trusted");
@@ -222,9 +222,17 @@ describe("Uniswap V4", () => {
     const closed = await scan(start);
     assert.equal(closed.confirmed.length, 0);
     assert.ok(closed.rejected.length > 0);
+    // The pool with the hook is set aside at once; the other pool of the trade is not to blame.
+    assert.ok(closed.rejected.includes("HookRefused"), closed.rejected.join("; "));
+    assert.equal(closed.bot.book.pools.get(v4.id).banned, true);
+    assert.equal(closed.bot.book.pools.get(v3).strikes, 0);
+    assert.ok(!closed.bot.book.pools.get(v3).banned);
+    // Once the hook lets trades through again, a bot that starts then trades it as before.
     await chain.write(0, hook, m.contracts.watchingHook.abi, "close", [false]);
+    const reopened = await blockNumber();
+    await m.v4Swap(v4, W, units(0.0001));
     await m.v3Swap(v3, W, units(0.0001));
-    await assertExact((await scan(start)).confirmed[0]);
+    await assertExact((await scan(reopened)).confirmed[0]);
   });
 
   test("leaves out pools whose hook can change what a swap pays", async () => {

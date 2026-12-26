@@ -70,12 +70,22 @@ export function codeFor(owner) {
 }
 
 const ERROR_STRING = "0x08c379a0"; // Error(string), what require() reverts with
+// What Uniswap V4's PoolManager reverts with, by the first four bytes.
+const V4_ERRORS = {
+  "0x5212cba1": "CurrencyNotSettled", // a token did not arrive whole (it taxes transfers, say)
+  "0x90bfb865": "HookRefused", // the pool's hook reverted (WrappedError)
+  "0xa9e35b2f": "HookRefused",
+  "0x1e048e1d": "InvalidHookResponse",
+  "0x486aa307": "PoolNotInitialized",
+  "0x7c9c6e8f": "PriceLimitAlreadyExceeded",
+};
 
 const revertReason = (error) => {
   const data = error?.data ?? error?.cause?.data ?? error?.cause?.cause?.data;
   if (typeof data === "string" && data.length >= 10) {
     try {
       if (data.startsWith(ERROR_STRING)) return { reverted: true, error: decodeAbiParameters([{ type: "string" }], "0x" + data.slice(10))[0].slice(0, 80) };
+      if (V4_ERRORS[data.slice(0, 10)]) return { reverted: true, error: V4_ERRORS[data.slice(0, 10)] };
       const { errorName, args } = decodeErrorResult({ abi: artifact.abi, data });
       // Unprofitable says how much the trade had to end with and how much it had.
       return errorName === "Unprofitable" ? { reverted: true, error: errorName, needed: args[0], have: args[1] } : { reverted: true, error: errorName };
