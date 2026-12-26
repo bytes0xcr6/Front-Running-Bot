@@ -180,8 +180,10 @@ describe("Uniswap V4", () => {
     assert.equal(confirmed.length, 1);
     await assertExact(confirmed[0]);
     // Each swap reports what it was charged: the book follows without asking again.
-    await m.v4Swap(dear, W, units(3));
-    const later = await scan(start);
+    const mark = await blockNumber();
+    await m.v4Swap(dear, W, units(40));
+    await m.v4Swap(cheap, W, units(0.0001));
+    const later = await scan(mark + 1);
     assert.deepEqual([later.bot.book.pools.get(dear.id).fee, later.bot.book.pools.get(dear.id).feeBack].sort(), [3300n, 3997n]);
     assert.equal(later.confirmed.length, 1);
     await assertExact(later.confirmed[0]);
