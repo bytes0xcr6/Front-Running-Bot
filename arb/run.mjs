@@ -205,7 +205,7 @@ async function send(trade, number) {
       : sent.missed ? `no builder included it (cost nothing; ${sent.relays.length} took the bundle)`
       : sent.late ? `in block ${sent.block}, the gap was already gone (${sent.gasUsed} gas)`
       : sent.ok === undefined ? "not seen in a block yet"
-      : `reverted in block ${sent.block}`;
+      : `reverted in block ${sent.block} (${sent.gasUsed} gas${trade.gas ? `, ${trade.gas} in the rehearsal` : ""})`;
     say(`#${number} sent ${sent.hash}${trade.gas ? "" : " without rehearsal"}: ${outcome}`);
     record({ event: "sent", hash: sent.hash, ok: sent.ok, late: sent.late, missed: sent.missed, quick: !trade.gas, block: sent.block, gasUsed: sent.gasUsed?.toString(), expectedNetUsd: +trade.netUsd.toFixed(4) });
     // A trade that reverts although the contract had just looked: its pools are not what they seemed.

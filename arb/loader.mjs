@@ -40,20 +40,12 @@ export async function describePools(rpc, addresses, multicall = MULTICALL) {
   // Small batches: some public nodes cap the size of a reply.
   for (let at = 0; at < addresses.length; at += BATCH) {
     const batch = addresses.slice(at, at + BATCH);
-    const calls = [
-      { target: multicall, allowFailure: false, callData: encodeFunctionData({ abi: multicallAbi, functionName: "getBlockNumber" }) },
-      ...batch.flatMap((target) => FIELDS.map((field) => ({ target, allowFailure: true, callData: SELECTOR[field] }))),
-    ];
-    const raw = await rpc("eth_call", [
-      { to: multicall, data: encodeFunctionData({ abi: multicallAbi, functionName: "aggregate3", args: [calls] }) },
-      "latest",
-    ]);
-    const results = decodeFunctionResult({ abi: multicallAbi, functionName: "aggregate3", data: raw });
-    const block = Number(BigInt(results[0].returnData));
+    const calls = batch.flatMap((target) => FIELDS.map((field) => ({ target, allowFailure: true, callData: SELECTOR[field] })));
+    const { block, results } = await aggregate(rpc, multicall, calls, FIELDS.length);
     batch.forEach((pool, i) => {
       const got = {};
       FIELDS.forEach((field, j) => {
-        const result = results[1 + i * FIELDS.length + j];
+        const result = results[i * FIELDS.length + j];
         got[field] = result.success && result.returnData.length >= 66 ? result.returnData : null;
       });
       described.set(pool, describe(got, block));
@@ -104,9 +96,29 @@ const TICK_CALLS = 150; // calls per request, to stay under the reply size publi
 
 const int = (value) => BigInt.asUintN(256, BigInt(value)).toString(16).padStart(64, "0");
 
-async function aggregate(rpc, multicall, calls) {
+const TOO_MUCH_GAS = /out of gas|gas limit|exceeds provider limit|gas exceeds/i;
+const FAILED = { success: false, returnData: "0x" };
+
+/**
+ * Many reads in one request. Returns { block, results }, one result per call.
+ * Some chains give a request little gas (Monad), and one contract that burns
+ * all it is given can sink the whole request: when the node says the request
+ * ran out of gas it is asked again in two halves, down to `unit` calls (those
+ * that belong together), which then count as failed.
+ */
+async function aggregate(rpc, multicall, calls, unit = 1) {
   const all = [{ target: multicall, allowFailure: false, callData: encodeFunctionData({ abi: multicallAbi, functionName: "getBlockNumber" }) }, ...calls];
-  const raw = await rpc("eth_call", [{ to: multicall, data: encodeFunctionData({ abi: multicallAbi, functionName: "aggregate3", args: [all] }) }, "latest"]);
+  let raw;
+  try {
+    raw = await rpc("eth_call", [{ to: multicall, data: encodeFunctionData({ abi: multicallAbi, functionName: "aggregate3", args: [all] }) }, "latest"]);
+  } catch (error) {
+    if (!TOO_MUCH_GAS.test(error.message)) throw error;
+    if (calls.length <= unit) return { block: Number(await rpc("eth_blockNumber")), results: calls.map(() => FAILED) };
+    const half = Math.ceil(calls.length / unit / 2) * unit;
+    const first = await aggregate(rpc, multicall, calls.slice(0, half), unit);
+    const second = await aggregate(rpc, multicall, calls.slice(half), unit);
+    return { block: Math.min(first.block, second.block), results: [...first.results, ...second.results] };
+  }
   const results = decodeFunctionResult({ abi: multicallAbi, functionName: "aggregate3", data: raw });
   return { block: Number(BigInt(results[0].returnData)), results: results.slice(1) };
 }

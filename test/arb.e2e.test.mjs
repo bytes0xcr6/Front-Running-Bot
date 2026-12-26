@@ -239,8 +239,10 @@ describe("finds and executes arbitrage", () => {
     const sent = await sendTrade(operator, trade, how);
     assert.equal(sent.ok, true);
     assert.equal((await balance(W, owner)) - had, trade.profit);
-    assert.ok(sent.gasUsed <= (trade.gas * 13n) / 10n, "the gas limit covered it");
-    const transaction = await chain.client.getTransaction({ hash: sent.hash });
+    const transaction0 = await chain.client.getTransaction({ hash: sent.hash });
+    // Sent as `attempt`, the contract also looks at each pool first: the limit allows for the rehearsed gas and the look.
+    assert.ok(transaction0.gas >= trade.gas + 60_000n && sent.gasUsed < transaction0.gas, `gas used ${sent.gasUsed}, limit ${transaction0.gas}, rehearsed ${trade.gas}`);
+    const transaction = transaction0;
     assert.ok(transaction.maxPriorityFeePerGas > 0n, "part of the profit is offered as a tip");
     const tipUsd = (Number(transaction.maxPriorityFeePerGas * sent.gasUsed) / 1e18) * bot.engine.nativeUsd; // paid on the gas used
     assert.ok(tipUsd <= trade.netUsd * 0.3 + 1e-9, "never more than the agreed share of the profit");

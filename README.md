@@ -1,6 +1,6 @@
 # Arbitrage Bot and Sandwich Detector
 
-Two programs for exchanges built like Uniswap V2 and V3, on ten chains:
+Two programs for exchanges built like Uniswap V2 and V3, on 29 chains:
 
 | Program | What it does | Sends transactions? |
 | --- | --- | --- |
@@ -41,7 +41,7 @@ npm install
 npm start base
 ```
 
-Chains: `ethereum`, `bsc`, `base`, `arbitrum`, `optimism`, `polygon`, `avalanche`, `sonic`, `linea`, `unichain`.
+Chains (29): `ethereum`, `bsc`, `base`, `arbitrum`, `optimism`, `polygon`, `avalanche`, `sonic`, `linea`, `unichain`, and, added after a survey of less crowded chains, `monad`, `hyperevm`, `robinhood`, `cronos`, `mantle`, `xlayer`, `arc`, `ink`, `gnosis`, `flare`, `celo`, `berachain`, `plasma`, `sei`, `kaia`, `ronin`, `morph`, `fraxtal`, `worldchain`. Any other chain can be run from a file: `npm start my-chain.json` (same fields as an entry of `arb/chains.mjs`).
 
 No key, no contract and no money are needed. The bot follows the chain, and for every trade it would make it asks the node to rehearse it against the real pools:
 
@@ -131,8 +131,6 @@ When it starts, the bot says how it will send:
 | `RPC_SEND` | Where to send transactions when not in bundles. | the chain's sequencer, else `RPC_HTTP` |
 | `QUICK=0` | Always wait for the rehearsal before sending. | off |
 
-A chain that is not in `arb/chains.mjs` can be run from a file with the same fields: `npm start my-chain.json`.
-
 Risks you take in live mode: gas spent on reverted transactions; bugs in the contract or the bot; tokens that behave unexpectedly; your keys. Trading may be regulated where you live. Nothing here is financial advice.
 
 ## Tests
@@ -160,7 +158,7 @@ Copies Ethereum, BSC and Base as they are right now (needs network), has a trade
 
 `npm run check:chains` checks that every chain's public nodes answer and can do what the bot asks of them, and that the sequencers and block builders it would send to are there (nothing is sent).
 
-Results on 26 December 2026: `npm test` 82 of 82; copies of Ethereum 4 of 4, BSC 2 of 2, Base 4 of 4, each with the profit received equal to the profit predicted; `check:chains` 10 of 10.
+Results on 26 December 2026: `npm test` 82 of 82; copies of Ethereum 4 of 4, BSC 2 of 2, Base 4 of 4, each with the profit received equal to the profit predicted; `check:chains` 29 of 29.
 
 Nothing has been sent to a real network: no contract deployed, no bundle, no transaction. That first step is yours.
 
@@ -244,7 +242,9 @@ Sandwich in block 141570182, ZEC -> 0xa2bcde57c51225f0ce909cf9b962442d091d7777
 
 ## What it does not do
 
-- Curve, Balancer, Uniswap V4 and Solidly stable pairs (different math).
+- Uniswap V4, which by now is the largest exchange on several chains (a third of Ethereum's volume, most of Unichain's). Its pools without hooks use the V3 math the bot already has; it is the most useful thing to add next.
+- Curve, Balancer, Liquidity Book and Solidly stable pairs (different math).
+- PulseChain and other chains without the Cancun opcodes the contract uses.
 - Cycles of more than three pools, or across chains.
 - Tokens that tax transfers, and pools that change their fee within the block of a trade: the rehearsal rejects them, the bot does not predict them.
 - Anything with pending transactions. Most arbitrage money is taken by bots that watch trades before they are confirmed and place their own right behind them. That is the same machinery as a sandwich, which this repository used to be, and it is left out on purpose.

@@ -26,6 +26,18 @@ before(async () => {
 after(() => chain?.stop());
 
 const balance = (token, holder) => chain.read(token, ABI.token, "balanceOf", [holder]);
+
+/** What a builder checks before including a transaction. Only a revert counts as a no: a hiccup of the local node is asked again. */
+async function wouldSucceed(call) {
+  for (let tries = 0; ; tries++) {
+    try {
+      await chain.rpc("eth_call", [call, "latest"]);
+      return true;
+    } catch (error) {
+      if (/revert/i.test(error.message) || tries === 3) return false;
+    }
+  }
+}
 const blockNumber = async () => Number(await chain.client.getBlockNumber());
 const funds = (wallet) => chain.client.getBalance({ address: chain.addresses[wallet] });
 const count = (wallet) => chain.client.getTransactionCount({ address: chain.addresses[wallet] });
@@ -45,10 +57,7 @@ async function builder() {
       for (const raw of bundle.txs) {
         const tx = parseTransaction(raw);
         const from = await recoverTransactionAddress({ serializedTransaction: raw });
-        const works = await chain.rpc("eth_call", [{ from, to: tx.to, data: tx.data }, "latest"]).then(
-          () => true,
-          () => false,
-        );
+        const works = await wouldSucceed({ from, to: tx.to, data: tx.data });
         if (works && !included.has(raw)) {
           included.add(raw);
           await chain.rpc("eth_sendRawTransaction", [raw]);
@@ -125,7 +134,7 @@ test("a trade that lost the race is never included and costs nothing", async () 
     // The operator's next transaction still goes through: its count was not thrown off.
     const next = await gap();
     const again = await sendTrade(operator, next.trade, { ...next.how, block: next.block, waitMs: 20 });
-    assert.equal(again.ok, true);
+    assert.equal(again.ok, true, JSON.stringify(again, (k, v) => (typeof v === "bigint" ? String(v) : v)));
   } finally {
     relay.stop();
   }
@@ -139,7 +148,7 @@ test("speaks to BSC builders their way, and reports when none takes the bundle",
     await assert.rejects(sendTrade(operatorWith([nobody]), trade, { ...how, block, waitMs: 20 }), /no builder accepted the bundle/);
 
     const sent = await sendTrade(operatorWith([nobody, { url: relay.url, style: "bsc" }]), trade, { ...how, block, waitMs: 20 });
-    assert.equal(sent.ok, true, "one builder out of reach does not stop the others");
+    assert.equal(sent.ok, true, `one builder out of reach does not stop the others (${JSON.stringify(sent, (k, v) => (typeof v === "bigint" ? String(v) : v))})`);
     assert.deepEqual(sent.relays, [relay.url]);
     assert.equal(relay.bundles.length, 1);
     assert.equal(relay.bundles[0].bundle.maxBlockNumber, block + 2, "good until two blocks from now");

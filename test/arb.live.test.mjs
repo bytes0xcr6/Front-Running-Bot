@@ -56,6 +56,18 @@ after(() => {
 
 const balance = (token, holder) => chain.read(token, ABI.token, "balanceOf", [holder]);
 
+/** What a builder checks before including a transaction. Only a revert counts as a no: a hiccup of the local node is asked again. */
+async function wouldSucceed(call) {
+  for (let tries = 0; ; tries++) {
+    try {
+      await chain.rpc("eth_call", [call, "latest"]);
+      return true;
+    } catch (error) {
+      if (/revert/i.test(error.message) || tries === 3) return false;
+    }
+  }
+}
+
 /** Starts the runner live and returns what it prints, a way to wait for a line, and a way to stop it. */
 function run(extra = {}) {
   const log = join(folder, `run-${Date.now()}.jsonl`);
@@ -120,10 +132,7 @@ test("live: with block builders configured, the trade goes to them as a private 
       for (const raw of params[0].txs) {
         const tx = parseTransaction(raw);
         const from = await recoverTransactionAddress({ serializedTransaction: raw });
-        const works = await chain.rpc("eth_call", [{ from, to: tx.to, data: tx.data }, "latest"]).then(
-          () => true,
-          () => false,
-        );
+        const works = await wouldSucceed({ from, to: tx.to, data: tx.data });
         if (works) await chain.rpc("eth_sendRawTransaction", [raw]).catch(() => {}); // the second copy is already in
       }
       response.setHeader("content-type", "application/json");

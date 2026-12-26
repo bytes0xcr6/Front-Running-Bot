@@ -16,6 +16,9 @@
 import { keccak256, toHex } from "viem";
 import { attemptData, executeData } from "./executor.mjs";
 
+// What `attempt` spends looking at one pool before it trades (measured: 20,000 to 27,000 on real pools).
+const LOOK_GAS_PER_POOL = 30_000n;
+
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const hex = (n) => "0x" + n.toString(16);
 
@@ -76,8 +79,10 @@ export async function sendTrade(operator, trade, { gasPrice, nativeUsd, tipShare
   operator.chainId ??= Number(await rpc("eth_chainId"));
   operator.nonce ??= Number(await rpc("eth_getTransactionCount", [account.address, "pending"]));
 
-  const expectedGas = trade.gas ?? BigInt(gasGuess);
-  const gas = trade.gas ? (trade.gas * 13n) / 10n : (expectedGas * 15n) / 10n; // some room over the rehearsal, more over a guess
+  // The rehearsal measured the trade alone. Sent as `attempt`, the contract also reads every pool first.
+  const look = inPrivate ? 0n : LOOK_GAS_PER_POOL * BigInt(trade.cycle.length);
+  const expectedGas = (trade.gas ?? BigInt(gasGuess)) + look;
+  const gas = trade.gas ? (expectedGas * 13n) / 10n + 30_000n : (expectedGas * 15n) / 10n; // some room over the rehearsal, more over a guess
   // Offer part of the expected profit as a tip, to be ordered ahead of rivals.
   const tipWei = BigInt(Math.max(0, Math.floor(((trade.netUsd * tipShare) / nativeUsd) * 1e18)));
   // The tip is paid per unit of gas used. Without a rehearsal the gas is a guess, so the tip is

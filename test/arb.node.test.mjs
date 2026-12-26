@@ -1,8 +1,10 @@
 // The connection to the node: several HTTP nodes with one taking over from
-// another, and following blocks by polling.
+// another, following blocks by polling, and reads that fit what a node allows.
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { after, describe, test } from "node:test";
+import { decodeFunctionData, encodeFunctionResult, parseAbi } from "viem";
+import { describePools } from "../arb/loader.mjs";
 import { endpoints, httpRpc, watchBlocks } from "../arb/node.mjs";
 
 /** A local JSON-RPC node that answers with whatever `answer(request)` returns: { status } or a reply body. */
@@ -76,4 +78,52 @@ test("without a WebSocket, follows the chain by polling and hands blocks over in
   stop();
   // The first poll only finds where the chain is; then every block with events comes once, in order.
   assert.deepEqual(got.slice(0, 3), [[104, [0, 1]], [106, [0, 1]], [108, [0, 1]]]);
+});
+
+describe("reading many pools in one request", () => {
+  const abi = parseAbi([
+    "struct Call { address target; bool allowFailure; bytes callData; }",
+    "struct Result { bool success; bytes returnData; }",
+    "function aggregate3(Call[] calls) view returns (Result[])",
+  ]);
+  const word = (n) => BigInt(n).toString(16).padStart(64, "0");
+  const pair = (i) => "0x" + (0xa000 + i).toString(16).padStart(40, "0");
+  const BURNER = "0x" + "bb".repeat(20);
+
+  /** A node whose requests may hold `budget` calls and no contract that burns its gas. Every other address is a V2 pair. */
+  const stingyNode = (budget, requests) => async (method, params) => {
+    if (method === "eth_blockNumber") return "0x64";
+    const [calls] = decodeFunctionData({ abi, data: params[0].data }).args;
+    requests.push(calls.length);
+    if (calls.length > budget || calls.some((call) => call.target.toLowerCase() === BURNER)) throw new Error("eth_call: out of gas");
+    const results = calls.map(({ callData }, i) => {
+      if (i === 0) return { success: true, returnData: "0x" + word(100) }; // getBlockNumber
+      if (callData === "0x0dfe1681") return { success: true, returnData: "0x" + word(0x1111) }; // token0
+      if (callData === "0xd21220a7") return { success: true, returnData: "0x" + word(0x2222) }; // token1
+      if (callData === "0x0902f1ac") return { success: true, returnData: "0x" + word(5000) + word(7000) + word(0) }; // getReserves
+      return { success: false, returnData: "0x" };
+    });
+    return encodeFunctionResult({ abi, functionName: "aggregate3", result: results });
+  };
+
+  test("asks again in smaller pieces when the node gives a request little gas", async () => {
+    const requests = [];
+    const pools = Array.from({ length: 30 }, (_, i) => pair(i));
+    const described = await describePools(stingyNode(100, requests), pools);
+    assert.equal(described.size, 30);
+    assert.ok([...described.values()].every((meta) => meta && meta.v3 === false && meta.reserve0 === 5000n && meta.block === 100));
+    assert.ok(requests[0] > 100 && requests.slice(1).every((size) => size < requests[0]), "the first request was too big; the ones after it were smaller");
+  });
+
+  test("one contract that burns all its gas does not hide the pools next to it", async () => {
+    const requests = [];
+    const pools = [pair(1), pair(2), BURNER, pair(3), pair(4)];
+    const described = await describePools(stingyNode(1000, requests), pools);
+    assert.equal(described.get(BURNER), null, "it is not a pool");
+    for (const good of [pair(1), pair(2), pair(3), pair(4)]) assert.equal(described.get(good).reserve1, 7000n);
+  });
+
+  test("any other failure is not swallowed", async () => {
+    await assert.rejects(describePools(async () => Promise.reject(new Error("eth_call: HTTP 500")), [pair(1)]), /HTTP 500/);
+  });
 });
