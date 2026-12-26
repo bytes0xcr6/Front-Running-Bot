@@ -6,6 +6,12 @@
 // taken in one of them. `stable` ones count as one dollar; the others are
 // priced from the pools themselves.
 //
+// `relays` are block builders that take private bundles (send.mjs): a trade sent
+// to them is only included if it succeeds. `send` is where to send transactions
+// when it is not the node the bot reads from (a sequencer's own endpoint: one
+// hop less). `tipShare` is the part of the expected profit offered to be ordered
+// first; where losing costs nothing (relays) the going rate is high.
+//
 // `settleMs` is how long to wait for more events of a block before acting on
 // those that arrived: the longest pause seen between events of the same block
 // in 99 blocks out of 100, measured on the public WebSocket nodes. Acting on
@@ -22,6 +28,12 @@ export const CHAINS = {
     logChunk: 20,
     blockSeconds: 12,
     settleMs: 30,
+    relays: [
+      { url: "https://relay.flashbots.net", style: "flashbots" },
+      { url: "https://rpc.titanbuilder.xyz", style: "flashbots" },
+      { url: "https://rpc.buildernet.org", style: "flashbots" },
+    ],
+    tipShare: 0.7,
     native: "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2",
     bases: {
       "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2": token("WETH", 18),
@@ -37,6 +49,12 @@ export const CHAINS = {
     logChunk: 20,
     blockSeconds: 0.45,
     settleMs: 35,
+    relays: [
+      { url: "https://puissant-builder.48.club", style: "bsc" },
+      { url: "https://bsc.blockrazor.xyz", style: "bsc" },
+      { url: "https://rpc.bsc.jetbldr.xyz", style: "bsc" },
+    ],
+    tipShare: 0.7,
     native: "0xbb4cdb9cbd36b01bd1cbaebf2de08d9173bc095c",
     bases: {
       "0xbb4cdb9cbd36b01bd1cbaebf2de08d9173bc095c": token("WBNB", 18),
@@ -51,6 +69,7 @@ export const CHAINS = {
     logChunk: 100,
     blockSeconds: 0.2,
     settleMs: 20,
+    send: "https://mainnet-sequencer.base.org",
     native: "0x4200000000000000000000000000000000000006",
     bases: {
       "0x4200000000000000000000000000000000000006": token("WETH", 18),
@@ -64,6 +83,7 @@ export const CHAINS = {
     logChunk: 200,
     blockSeconds: 0.25,
     settleMs: 10,
+    send: "https://arb1-sequencer.arbitrum.io/rpc",
     native: "0x82af49447d8a07e3bd95bd0d56f35241523fbab1",
     bases: {
       "0x82af49447d8a07e3bd95bd0d56f35241523fbab1": token("WETH", 18),
@@ -79,6 +99,7 @@ export const CHAINS = {
     logChunk: 100,
     blockSeconds: 2,
     settleMs: 15,
+    send: "https://mainnet-sequencer.optimism.io",
     native: "0x4200000000000000000000000000000000000006",
     bases: {
       "0x4200000000000000000000000000000000000006": token("WETH", 18),

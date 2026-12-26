@@ -11,7 +11,9 @@ export function encodePath(cycle) {
       pool.address,
       zeroForOne ? pool.token0 : pool.token1,
       numberToHex((zeroForOne ? 1 : 0) | (pool.v3 ? 2 : 0), { size: 1 }),
-      numberToHex(pool.v3 ? 0n : pool.fee, { size: 3 }),
+      // A V2 pair is traded with this fee. A V3 pool charges its own: there it only tells
+      // the contract's `attempt` what to expect.
+      numberToHex(pool.fee ?? 0n, { size: 3 }),
     ]),
   );
 }

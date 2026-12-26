@@ -78,7 +78,9 @@ contract ArbExecutor {
     }
 
     /// @param path hops of 44 bytes each: pool, tokenIn, flags (bit 0: tokenIn is the
-    ///        pool's token0; bit 1: V3 style pool), fee in millionths (V2 style only).
+    ///        pool's token0; bit 1: V3 style pool), fee in millionths. A V2 style pair is
+    ///        traded with that fee; for a V3 style pool, which charges its own, it only
+    ///        serves `attempt` to judge whether the trade is still worth making.
     ///        The output of each hop is the input of the next; the last hop must
     ///        return the first hop's tokenIn.
     /// @param amountIn how much of the first token to borrow from the first pool.
@@ -263,7 +265,7 @@ contract ArbExecutor {
             uint256 reserveOut;
             uint256 fee = hop.fee;
             if (hop.v3) {
-                (reserveIn, reserveOut, fee) = _v3Curve(hop);
+                (reserveIn, reserveOut) = _v3Curve(hop);
             } else {
                 (reserveIn, reserveOut) = _reserves(hop);
             }
@@ -289,13 +291,12 @@ contract ArbExecutor {
     }
 
     /// A V3 style pool at its current price, as the reserves of the constant product
-    /// pair it behaves like until the next tick, and the fee it charges right now
-    /// (some pools change it from block to block).
-    function _v3Curve(Hop memory hop) private view returns (uint256 reserveIn, uint256 reserveOut, uint256 fee) {
+    /// pair it behaves like until the next tick. Its fee is not asked for here: on pools
+    /// that work it out on every call that costs more than the rest of the look.
+    function _v3Curve(Hop memory hop) private view returns (uint256 reserveIn, uint256 reserveOut) {
         uint256 sqrtPrice = _word(hop.pool, 0x3850c7bd) & type(uint160).max; // slot0()
         uint256 liquidity = _word(hop.pool, 0x1a686502) & type(uint128).max; // liquidity()
-        fee = _word(hop.pool, 0xddca3f43) & type(uint24).max; // fee()
-        if (sqrtPrice == 0) return (0, 0, fee);
+        if (sqrtPrice == 0) return (0, 0);
         uint256 reserve0 = (liquidity << 96) / sqrtPrice;
         uint256 reserve1 = _mulDiv(liquidity, sqrtPrice, 1 << 96);
         (reserveIn, reserveOut) = hop.zeroForOne ? (reserve0, reserve1) : (reserve1, reserve0);

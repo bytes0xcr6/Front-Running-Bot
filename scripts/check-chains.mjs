@@ -1,8 +1,11 @@
 // Checks every chain in arb/chains.mjs against the live network: chain id,
 // each base token's symbol and decimals, Multicall3, the log range the node
-// accepts, state overrides (needed for dry runs) and the event stream.
+// accepts, state overrides (needed for dry runs), the event stream, and that
+// the places trades would be sent to (sequencers, block builders) are there.
 // Run with: npm run check:chains
-import { decodeFunctionResult, encodeFunctionData, parseAbi } from "viem";
+import { decodeFunctionResult, encodeFunctionData, keccak256, parseAbi, toHex } from "viem";
+import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
+import { bundleRequest } from "../arb/send.mjs";
 import { CHAINS } from "../arb/chains.mjs";
 import { ALL_TOPICS } from "../arb/events.mjs";
 import { artifact, codeFor } from "../arb/executor.mjs";
@@ -12,6 +15,7 @@ const erc20 = parseAbi(["function symbol() view returns (string)", "function dec
 const PRETEND = "0x00000000000000000000000000000000000a4b17";
 const OWNER = "0x1111111111111111111111111111111111111111";
 const only = process.argv.slice(2);
+const identity = privateKeyToAccount(generatePrivateKey()); // made up for this run: builders want requests signed by some key
 
 async function check(name, chain) {
   const rpc = httpRpc(chain.http, { retries: 1, timeoutMs: 10_000 });
@@ -55,6 +59,27 @@ async function check(name, chain) {
       setTimeout(() => (stop(), resolve(false)), 8000);
     });
     expect(subscribed, "the WebSocket did not accept the subscription");
+    // Where trades are sent: nothing is sent here, the endpoints only have to be there and
+    // speak the method. A sequencer must refuse a transaction that is not one; a block
+    // builder must refuse a bundle with nothing in it.
+    const refusal = async (url, method, params, headers = {}) => {
+      const body = JSON.stringify({ jsonrpc: "2.0", id: 1, method, params });
+      const reply = await fetch(url, { method: "POST", headers: { "content-type": "application/json", ...headers }, body, signal: AbortSignal.timeout(10_000) });
+      return (await reply.json()).error?.message ?? "";
+    };
+    if (chain.send) {
+      const said = await refusal(chain.send, "eth_sendRawTransaction", ["0x00"]).catch((e) => "no answer: " + e.message);
+      expect(/transaction|rlp|decode|invalid/i.test(said) && !said.startsWith("no answer"), `${chain.send} does not take transactions: ${said.slice(0, 60)}`);
+    }
+    for (const relay of chain.relays ?? []) {
+      const { body, headers } = await bundleRequest(relay, "0x00", 1, identity);
+      const empty = body.replace('"txs":["0x00"]', '"txs":[]');
+      if (headers["X-Flashbots-Signature"]) headers["X-Flashbots-Signature"] = `${identity.address}:${await identity.signMessage({ message: keccak256(toHex(empty)) })}`;
+      const said = await fetch(relay.url, { method: "POST", headers: { "content-type": "application/json", ...headers }, body: empty, signal: AbortSignal.timeout(10_000) })
+        .then(async (reply) => (await reply.json()).error?.message ?? "accepted an empty bundle")
+        .catch((e) => "no answer: " + e.message);
+      expect(/bundle|txs|params/i.test(said) && !said.startsWith("no answer"), `${relay.url} does not take bundles: ${said.slice(0, 60)}`);
+    }
   } catch (error) {
     problems.push(error.message.slice(0, 100));
   }

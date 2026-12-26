@@ -7,7 +7,7 @@ import { encodeFunctionData, parseAbi } from "viem";
 import { Bot } from "../arb/bot.mjs";
 import { ALL_TOPICS } from "../arb/events.mjs";
 import { artifact, attemptData, executeData, outlook, rehearse } from "../arb/executor.mjs";
-import { sendTrade } from "../arb/send.mjs";
+import { operatorOf, sendTrade } from "../arb/send.mjs";
 import { deploy } from "../scripts/deploy.mjs";
 import { ABI, KEYS, logsByBlock, market, startChain, units } from "./helpers/chain.mjs";
 
@@ -231,7 +231,10 @@ describe("finds and executes arbitrage", () => {
     const owner = chain.addresses[OWNER];
     const had = await balance(W, owner);
     const how = { gasPrice: bot.engine.gasPrice, nativeUsd: bot.engine.nativeUsd, tipShare: 0.3, waitMs: 20 };
-    const operator = { wallet: chain.wallets[OPERATOR], rpc: chain.rpc, executor };
+    // Watch what it asks the node: sending must not take a round of questions each time.
+    const asked = [];
+    const rpc = (method, params) => (asked.push(method), chain.rpc(method, params));
+    const operator = operatorOf({ account: chain.wallets[OPERATOR].account, rpc, executor });
 
     const sent = await sendTrade(operator, trade, how);
     assert.equal(sent.ok, true);
@@ -239,11 +242,13 @@ describe("finds and executes arbitrage", () => {
     assert.ok(sent.gasUsed <= (trade.gas * 13n) / 10n, "the gas limit covered it");
     const transaction = await chain.client.getTransaction({ hash: sent.hash });
     assert.ok(transaction.maxPriorityFeePerGas > 0n, "part of the profit is offered as a tip");
-    const tipUsd = (Number(transaction.maxPriorityFeePerGas * transaction.gas) / 1e18) * bot.engine.nativeUsd;
+    const tipUsd = (Number(transaction.maxPriorityFeePerGas * sent.gasUsed) / 1e18) * bot.engine.nativeUsd; // paid on the gas used
     assert.ok(tipUsd <= trade.netUsd * 0.3 + 1e-9, "never more than the agreed share of the profit");
 
     // The same trade again: the gap is closed, as if a rival had been faster.
+    asked.length = 0;
     const again = await sendTrade(operator, trade, how);
+    assert.deepEqual([...new Set(asked)], ["eth_sendRawTransaction", "eth_getTransactionReceipt"], "signed here, with the count it keeps: one request to send");
     assert.equal(again.ok, false);
     assert.equal(again.late, true, "the contract looked, found nothing and stopped");
     assert.ok(again.gasUsed * 3n < sent.gasUsed, "for a fraction of the gas");
@@ -285,7 +290,7 @@ describe("finds and executes arbitrage", () => {
       // Sent the moment it is found: no rehearsal has come back yet, so there is no measured gas.
       assert.equal(candidate.gas, undefined);
       const how = { gasPrice: bot.engine.gasPrice, nativeUsd: bot.engine.nativeUsd, gasGuess: bot.engine.gasGuess(candidate.cycle), waitMs: 20 };
-      sending = sendTrade({ wallet: chain.wallets[OPERATOR], rpc: chain.rpc, executor }, candidate, how);
+      sending = sendTrade(operatorOf({ account: chain.wallets[OPERATOR].account, rpc: chain.rpc, executor }), candidate, how);
     };
     await feed(mark + 1);
     assert.equal(quick.length, 1);

@@ -6,12 +6,14 @@
 //                                    operator) and EXECUTOR (the deployed contract)
 //
 // Settings (environment): RPC_HTTP, RPC_WS, MIN_NET_USD (default 0.02),
-// BACKFILL_SECONDS (default 300), TIP_SHARE (default 0.3), QUICK=0 (live: always
-// wait for the rehearsal before sending), ARB_LOG (file for
+// BACKFILL_SECONDS (default 300), TIP_SHARE (default per chain, else 0.3), QUICK=0
+// (live: always wait for the rehearsal before sending), RPC_SEND (where to send
+// transactions, if not the node read from), RELAYS (block builders to send private
+// bundles to, instead of the chain's own list; PRIVATE=0 to send in public),
+// RELAY_KEY (key that signs requests to the builders; needs no funds), ARB_LOG (file for
 // one JSON line per opportunity), ARB_CAPTURE (file to record what the bot
 // sees, for npm run bench), SETTLE_MS (see chains.mjs).
-import { appendFileSync } from "node:fs";
-import { createWalletClient, http } from "viem";
+import { appendFileSync, readFileSync } from "node:fs";
 import { privateKeyToAccount } from "viem/accounts";
 import { Bot } from "./bot.mjs";
 import { CHAINS } from "./chains.mjs";
@@ -19,19 +21,23 @@ import { ALL_TOPICS } from "./events.mjs";
 import { Capture } from "./capture.mjs";
 import { rehearse } from "./executor.mjs";
 import { endpoints, fetchLogs, httpRpc, watchBlocks } from "./node.mjs";
-import { sendTrade } from "./send.mjs";
+import { operatorOf, sendTrade } from "./send.mjs";
 
 const args = process.argv.slice(2);
 const live = args.includes("--live");
-const name = args.find((a) => !a.startsWith("--")) ?? process.env.CHAIN;
-const chain = CHAINS[name];
+const wanted = args.find((a) => !a.startsWith("--")) ?? process.env.CHAIN;
+// A chain of your own: a JSON file with the same fields as an entry of chains.mjs, plus "name".
+const chain = wanted?.endsWith(".json") ? JSON.parse(readFileSync(wanted, "utf8")) : CHAINS[wanted];
 if (!chain) {
-  console.error(`Usage: node arb/run.mjs <chain> [--live]\nChains: ${Object.keys(CHAINS).join(", ")}`);
+  console.error(`Usage: node arb/run.mjs <chain | chain.json> [--live]\nChains: ${Object.keys(CHAINS).join(", ")}`);
   process.exit(1);
 }
+const name = chain.name ?? wanted;
 const env = process.env;
 const minNetUsd = Number(env.MIN_NET_USD ?? 0.02);
-const tipShare = Number(env.TIP_SHARE ?? 0.3);
+const tipShare = Number(env.TIP_SHARE ?? chain.tipShare ?? 0.3);
+// PRIVATE=0: send to the node like any transaction even where builders take private bundles.
+const relays = env.PRIVATE === "0" ? [] : env.RELAYS ? endpoints(env.RELAYS).map((url) => ({ url, style: env.RELAY_STYLE ?? chain.relays?.[0]?.style ?? "flashbots" })) : (chain.relays ?? []);
 const httpUrls = endpoints(env.RPC_HTTP ?? chain.http); // several nodes: the next one takes over when one is busy
 const rpc = httpRpc(httpUrls);
 
@@ -42,22 +48,33 @@ let account = {
   from: "0x1111111111111111111111111111111111111111",
   pretend: true,
 };
-let wallet = null;
+let operator = null;
 if (live) {
   if (!env.PRIVATE_KEY || !env.EXECUTOR) {
     console.error("--live needs PRIVATE_KEY (operator key) and EXECUTOR (contract address). See the README.");
     process.exit(1);
   }
-  const operator = privateKeyToAccount(env.PRIVATE_KEY);
-  wallet = createWalletClient({ account: operator, transport: http(env.RPC_SEND ?? httpUrls[0]) });
-  account = { executor: env.EXECUTOR.toLowerCase(), from: operator.address.toLowerCase(), pretend: false };
+  const key = privateKeyToAccount(env.PRIVATE_KEY);
+  account = { executor: env.EXECUTOR.toLowerCase(), from: key.address.toLowerCase(), pretend: false };
+  const sendUrl = env.RPC_SEND ?? chain.send;
+  operator = operatorOf({
+    account: key,
+    rpc,
+    executor: account.executor,
+    sendRpc: sendUrl ? httpRpc(endpoints(sendUrl), { retries: 1 }) : rpc,
+    relays,
+    // Builders identify senders by a signature; a key of its own keeps the operator's out of it.
+    identity: env.RELAY_KEY ? privateKeyToAccount(env.RELAY_KEY) : key,
+  });
   if ((await rpc("eth_getCode", [account.executor, "latest"])).length <= 2) {
     console.error(`No contract at ${account.executor} on ${name}. Deploy it first: npm run arb:deploy ${name}`);
     process.exit(1);
   }
 }
 
-const bot = new Bot(rpc, chain, account, { minNetUsd, alsoOnNewest: live });
+let busy = false; // live: one transaction at a time
+let arrived = Date.now(); // when the events being worked on arrived
+const bot = new Bot(rpc, chain, account, { minNetUsd, alsoOnNewest: live, multicall: chain.multicall });
 // Trades through pools that have been rehearsed exactly before do not wait for another
 // rehearsal: live, they are sent at once (the contract checks the pools again when it runs).
 bot.onQuick = (candidate) => {
@@ -113,7 +130,7 @@ const head = Number(await rpc("eth_blockNumber"));
 const backfillBlocks = Math.ceil(Number(env.BACKFILL_SECONDS ?? 300) / chain.blockSeconds);
 const started = Date.now();
 try {
-  const past = await fetchLogs(rpc, ALL_TOPICS, head - backfillBlocks, head, chain.logChunk);
+  const past = await fetchLogs(rpc, ALL_TOPICS, Math.max(0, head - backfillBlocks), head, chain.logChunk);
   for (const log of past) bot.book.apply(log);
   await bot.onLogs([]); // reads what those pools are and their current state
   bot.stats.blocks = 0;
@@ -122,6 +139,7 @@ try {
 }
 const ready = [...bot.book.pools.values()].filter((p) => !p.ignored && !p.early).length;
 say(`${live ? "LIVE" : "dry run"}: ${ready} pools known after ${Date.now() - started} ms, min profit $${minNetUsd}`);
+if (live) say(relays.length ? `trades go as private bundles to ${relays.length} block builders, offering ${tipShare * 100}% of the profit` : `trades go to ${env.RPC_SEND ?? chain.send ?? "the node"}, offering ${tipShare * 100}% of the profit`);
 
 const FEE_SWEEP_MS = 30_000;
 let newest = 0;
@@ -129,8 +147,6 @@ let blocksSeen = 0;
 
 // Opportunities being followed: how long does each one stay available?
 const open = new Map();
-let busy = false; // live: one transaction at a time
-let arrived = Date.now(); // when the events being worked on arrived
 
 async function onBlock(number, logs, arrivedAt) {
   const seenAt = Date.now();
@@ -172,24 +188,28 @@ async function send(trade, number) {
     const { engine } = bot;
     // The contract trades only if the gap still covers the gas of trading; otherwise it stops at the look.
     const gasGuess = engine.gasGuess(trade.cycle);
-    const restUsd = (Number(trade.gas ?? BigInt(gasGuess)) * Number(engine.gasPrice) * engine.nativeUsd) / 1e18;
-    const sent = await sendTrade({ wallet, rpc, executor: account.executor }, trade, {
+    const gasUsd = (Number(trade.gas ?? BigInt(gasGuess)) * Number(engine.gasPrice) * engine.nativeUsd) / 1e18;
+    const sent = await sendTrade(operator, trade, {
       gasPrice: engine.gasPrice,
       nativeUsd: engine.nativeUsd,
       tipShare,
-      minProfit: engine.fromUsd(trade.base, restUsd),
+      // What the trade must leave to be worth making: its gas and the tip offered.
+      minProfit: engine.fromUsd(trade.base, gasUsd + Math.max(0, trade.netUsd) * tipShare),
       gasGuess,
+      block: number,
       waitMs: Math.max(100, chain.blockSeconds * 500),
+      tries: relays.length ? Math.ceil(8 + 6 / chain.blockSeconds) : 60,
     });
     const outcome =
-      sent.ok === undefined ? "not seen in a block yet"
-      : sent.ok ? `SUCCEEDED in block ${sent.block}`
+      sent.ok ? `SUCCEEDED in block ${sent.block}`
+      : sent.missed ? `no builder included it (cost nothing; ${sent.relays.length} took the bundle)`
       : sent.late ? `in block ${sent.block}, the gap was already gone (${sent.gasUsed} gas)`
+      : sent.ok === undefined ? "not seen in a block yet"
       : `reverted in block ${sent.block}`;
     say(`#${number} sent ${sent.hash}${trade.gas ? "" : " without rehearsal"}: ${outcome}`);
-    record({ event: "sent", hash: sent.hash, ok: sent.ok, late: sent.late, quick: !trade.gas, block: sent.block, gasUsed: sent.gasUsed?.toString(), expectedNetUsd: +trade.netUsd.toFixed(4) });
+    record({ event: "sent", hash: sent.hash, ok: sent.ok, late: sent.late, missed: sent.missed, quick: !trade.gas, block: sent.block, gasUsed: sent.gasUsed?.toString(), expectedNetUsd: +trade.netUsd.toFixed(4) });
     // A trade that reverts although the contract had just looked: its pools are not what they seemed.
-    if (sent.ok === false && !sent.late) bot.distrust(trade.cycle);
+    if (sent.ok === false && !sent.late && !sent.missed) bot.distrust(trade.cycle);
   } catch (error) {
     say("send failed:", error.shortMessage ?? error.message);
   } finally {

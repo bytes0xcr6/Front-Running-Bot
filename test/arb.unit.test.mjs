@@ -302,6 +302,6 @@ test("encodes the route the way the contract reads it: 44 bytes per swap", () =>
   const path = encodePath(cycle).slice(2);
   assert.equal(path.length, 2 * 44 * 2);
   const hop = (i) => path.slice(i * 88, (i + 1) * 88);
-  assert.equal(hop(0), address(0xaa).slice(2) + W.slice(2) + "03" + "000000", "V3, token0 in; the pool knows its own fee");
+  assert.equal(hop(0), address(0xaa).slice(2) + W.slice(2) + "03" + (500).toString(16).padStart(6, "0"), "V3, token0 in, fee 0.05%");
   assert.equal(hop(1), address(0xbb).slice(2) + X.slice(2) + "00" + (3003).toString(16).padStart(6, "0"), "V2, token1 in, fee 0.3003%");
 });

@@ -13,7 +13,7 @@ import { parseAbi } from "viem";
 import { Bot } from "../arb/bot.mjs";
 import { CHAINS } from "../arb/chains.mjs";
 import { ALL_TOPICS } from "../arb/events.mjs";
-import { executeData } from "../arb/executor.mjs";
+import { attemptData, executeData, outlook } from "../arb/executor.mjs";
 import { ABI, contracts, logsByBlock, startChain } from "./helpers/chain.mjs";
 
 const wanted = (process.env.FORK ?? "").split(",").filter(Boolean);
@@ -115,13 +115,32 @@ for (const [name, markets] of Object.entries(MARKETS)) {
           assert.ok(trade.netUsd > 0.01, "the trade pays for its gas");
           assert.equal(trade.profit, trade.predicted, "the bot's own math matches the real pools to the last unit");
 
+          // What the contract itself makes of these real pools, read on the spot.
+          const seen = await outlook(chain.rpc, account, trade.cycle, trade.amountIn);
+          assert.ok(seen.gain * 100n > trade.profit * 95n && seen.gain * 100n < trade.profit * 105n, `the contract's own forecast (${seen.gain}) is within 5% of the exact profit (${trade.profit})`);
+
           const owner = chain.addresses[OWNER];
           const had = await balance(base, owner);
-          const receipt = await chain.send(OPERATOR, { to: executor, data: executeData(trade.cycle, trade.amountIn, 0n) });
-          assert.equal((await balance(base, owner)) - had, trade.profit, "the owner receives exactly the rehearsed profit");
+          let receipt;
+          let extra = "";
+          if (lender === "V3") {
+            // As a bundle sent to a block builder would run it.
+            receipt = await chain.send(OPERATOR, { to: executor, data: executeData(trade.cycle, trade.amountIn, 0n) });
+            assert.equal((await balance(base, owner)) - had, trade.profit, "the owner receives exactly the rehearsed profit");
+          } else {
+            // As live mode sends it everywhere else: the contract decides when it runs.
+            receipt = await chain.send(OPERATOR, { to: executor, data: attemptData(trade.cycle, trade.amountIn, 0n) });
+            const gained = (await balance(base, owner)) - had;
+            assert.ok(gained * 1000n >= trade.profit * 999n && gained <= trade.profit + 1000n, `the owner receives the rehearsed profit (${gained} of ${trade.profit})`);
+            // Told not to bother for less than a hundredth of that (in real use: for less than its gas).
+            const late = await chain.send(OPERATOR, { to: executor, data: attemptData(trade.cycle, trade.amountIn, trade.profit / 100n) });
+            assert.equal((await balance(base, owner)) - had, gained, "a second look finds nothing left and takes nothing");
+            assert.ok(late.gasUsed < 80_000n, `and costs ${late.gasUsed} gas`);
+            extra = `, a look that finds nothing ${late.gasUsed} gas`;
+          }
           assert.equal(await balance(native, executor), 0n, "the contract keeps nothing");
           assert.equal(await balance(quote, executor), 0n, "the contract keeps nothing");
-          console.log(`    ${name}, ${market.name}: $${trade.profitUsd.toFixed(2)} in ${settings.bases[base].symbol}, ${receipt.gasUsed} gas`);
+          console.log(`    ${name}, ${market.name}: $${trade.profitUsd.toFixed(2)} in ${settings.bases[base].symbol}, ${receipt.gasUsed} gas${extra}`);
         });
       }
     }
