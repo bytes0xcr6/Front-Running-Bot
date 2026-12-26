@@ -1,10 +1,12 @@
 // Records what the bot saw on a chain (pools and events, block by block) and
 // plays it back later without any network. Used to measure the bot's speed
 // and to test it against real market data.
-import { readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { gunzipSync, gzipSync } from "node:zlib";
 import { Book, usable } from "./book.mjs";
 import { Engine } from "./engine.mjs";
+import { ALL_TOPICS } from "./events.mjs";
+import { fetchLogs } from "./node.mjs";
 
 // JSON has no big integers: they are written as digits followed by "n".
 const write = (value) => JSON.stringify(value, (_, v) => (typeof v === "bigint" ? v + "n" : v));
@@ -33,6 +35,34 @@ export function loadCapture(path) {
   const data = read(gunzipSync(readFileSync(path)).toString());
   for (const [address, meta] of Object.entries(data.pools)) data.pools[address] = meta && read(meta);
   return data;
+}
+
+/**
+ * Where each recorded event sits in its block: Map "block:logIndex" ->
+ * [transaction index, transaction hash]. A recording does not keep it, so it
+ * is read from the node once and kept next to the recording.
+ */
+export async function eventPositions(path, capture, chain, rpc) {
+  const positionsPath = path.replace(/\.json\.gz$/, "") + ".txs.json";
+  if (existsSync(positionsPath)) return new Map(Object.entries(JSON.parse(readFileSync(positionsPath))));
+  const positions = new Map();
+  const first = capture.blocks[0][0];
+  const last = capture.blocks.at(-1)[0];
+  const step = chain.logChunk * 8;
+  const ranges = [];
+  for (let from = first; from <= last; from += step) ranges.push([from, Math.min(last, from + step - 1)]);
+  let next = 0;
+  const worker = async () => {
+    while (next < ranges.length) {
+      const [from, to] = ranges[next++];
+      for (const log of await fetchLogs(rpc, ALL_TOPICS, from, to, chain.logChunk)) {
+        positions.set(`${Number(log.blockNumber)}:${Number(log.logIndex)}`, [Number(log.transactionIndex), log.transactionHash]);
+      }
+    }
+  };
+  await Promise.all([worker(), worker(), worker()]);
+  writeFileSync(positionsPath, JSON.stringify(Object.fromEntries(positions)));
+  return positions;
 }
 
 /**

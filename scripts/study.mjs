@@ -9,11 +9,10 @@
 // closes it, how far down the block, and how much of the gain they pay away.
 // The recording has no transaction positions, so they are read from the node
 // (and kept next to the recording for the next run).
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { writeFileSync } from "node:fs";
 import { CHAINS } from "../arb/chains.mjs";
-import { loadCapture } from "../arb/capture.mjs";
-import { ALL_TOPICS } from "../arb/events.mjs";
-import { endpoints, fetchLogs, httpRpc } from "../arb/node.mjs";
+import { eventPositions, loadCapture } from "../arb/capture.mjs";
+import { endpoints, httpRpc } from "../arb/node.mjs";
 import { census, summarise } from "../arb/study.mjs";
 
 const args = process.argv.slice(2);
@@ -35,27 +34,7 @@ const hex = (n) => "0x" + n.toString(16);
 
 const first = capture.blocks[0][0];
 const last = capture.blocks.at(-1)[0];
-const positionsPath = path.replace(/\.json\.gz$/, "") + ".txs.json";
-let positions; // "block:logIndex" -> [transaction index, hash]
-if (existsSync(positionsPath)) {
-  positions = new Map(Object.entries(JSON.parse(readFileSync(positionsPath))));
-} else {
-  positions = new Map();
-  const step = chain.logChunk * 8;
-  const ranges = [];
-  for (let from = first; from <= last; from += step) ranges.push([from, Math.min(last, from + step - 1)]);
-  let next = 0;
-  const worker = async () => {
-    while (next < ranges.length) {
-      const [from, to] = ranges[next++];
-      for (const log of await fetchLogs(rpc, ALL_TOPICS, from, to, chain.logChunk)) {
-        positions.set(`${Number(log.blockNumber)}:${Number(log.logIndex)}`, [Number(log.transactionIndex), log.transactionHash]);
-      }
-    }
-  };
-  await Promise.all([worker(), worker(), worker()]);
-  writeFileSync(positionsPath, JSON.stringify(Object.fromEntries(positions)));
-}
+const positions = await eventPositions(path, capture, chain, rpc); // "block:logIndex" -> [transaction index, hash]
 
 // ---- Replay, one transaction at a time ----
 

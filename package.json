@@ -14,6 +14,7 @@
     "test:fork": "FORK=all node --test test/arb.fork.test.mjs",
     "bench": "node scripts/bench.mjs",
     "study": "node --env-file-if-exists=.env scripts/study.mjs",
+    "mevshare": "node --env-file-if-exists=.env scripts/mevshare.mjs",
     "learn:eval": "node scripts/learn-eval.mjs"
   },
   "engines": {
