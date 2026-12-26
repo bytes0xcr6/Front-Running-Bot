@@ -1,59 +1,68 @@
-# Front Running / Sniper / Sandwich Bot for Sandwiching Transactions
-### 🐰 <a href="https://pancakeswap.finance/">Pancake Swap</a> - Binance Smart Chain 🐰
+# Sandwich Attack Detector for PancakeSwap
 
-<img width="600" alt="Captura de pantalla 2023-03-09 123256" src="https://user-images.githubusercontent.com/102038261/224323139-c40115e2-8c3a-4aad-8cbb-ad31dd9d7a26.png">
+Watches [PancakeSwap](https://pancakeswap.finance/) V2 and V3 on BNB Smart Chain and reports sandwich attacks as they land in a block.
 
-This is a front running bot designed to sandwich transactions with high value on the Pancake Swap DEX on the Binance Smart Chain. The bot monitors the mempool for high-value transactions and then attempts to get ahead of them by submitting its own transaction with a slightly higher gas price. Once the bot's transaction is confirmed, it then submits a second transaction with a lower gas price to complete the sandwich.
+It only reads. It has no wallet, asks for no private key and never sends a transaction.
 
-## Getting Started
+## What is a sandwich attack?
 
-<img width="500" alt="image" src="https://user-images.githubusercontent.com/102038261/224335705-8677583b-da35-4d21-8578-a2b985b7b0f8.png">
+Three transactions in the same pool, in this order:
 
+1. The attacker buys a token, which pushes its price up.
+2. The victim's purchase goes through at that worse price.
+3. The attacker sells what they bought and keeps the difference.
 
-### Prerequisites
-To use this bot, you'll need:
+## Run it
 
-- An BSC Wss Node, such as QuickNode, that supports Binance Smart Chain. I used <a href="https://getblock.io/">GetBlock.io</a> (As you get 40K free requests per day)
-- A wallet with enough funds to cover the gas fees for the transactions
-- Knowledge of JavaScript and Node.js
+You need [Node.js](https://nodejs.org/) 22.9 or newer. There is nothing to install.
 
-### Installation
-To install the bot, simply clone the repository and install the dependencies:
-
-Copy code
 ```
-git clone https://github.com/CristianRicharte6/Front-Running-Bot
+git clone https://github.com/bytes0xcr6/Front-Running-Bot
 cd Front-Running-Bot
-npm install
-```
-### Configuration
-Before running the bot, you'll need to configure it with your BSC node and wallet information. Copy the example.env file and rename it to .env. Then fill in the following fields:
-```
-PORT=<Port>
-WSS=<wss Node Url>
-PRIVATE_KEY=<the private key of your wallet>
+npm start
 ```
 
-You can also update the next fields in the bot.js:
-```
-line41: const budget = "How much you would like to buy when the bot executes the transaction"
-```
-```
-line198: if (value > "It will filter transactions with higer value than this number") {}
-```
-
-### Running the Bot
-
-To run the bot, simply run the following command:
+It prints each attack it finds, and a summary every minute:
 
 ```
-nodemon bot.js
+Sandwich in block 141570182, ZEC -> 0xa2bcde57c51225f0ce909cf9b962442d091d7777
+  Attacker  0x07d9fe3e5f317c1facb985e1dee13fcec59777a3
+  Buys      0.223577 ZEC  https://bscscan.com/tx/0x290212a5...
+  Victim    0.372628 ZEC  https://bscscan.com/tx/0x3c765ee6...
+  Sells     0.228637 ZEC  https://bscscan.com/tx/0x13e792b4...
+  Profit    0.00506011 ZEC, before gas and fees
 ```
-  
-The bot will start monitoring the mempool for high-value transactions on Pancake Swap router V2 and attempt to sandwich them.
 
-## Contributing
-If you'd like to contribute to this project, please fork the repository and submit a pull request. Before submitting a pull request, please make sure that your code adheres to the project's style guidelines and passes all tests.
+It uses a free public node by default. To use your own, create a `.env` file:
+
+```
+WSS=<your BSC WebSocket URL>
+```
+
+## How it decides
+
+`detector.js` looks at the swaps of each block, pool by pool:
+
+- **Amounts:** somebody buys and later sells about the same quantity (within 10%) at a profit, with another purchase in between.
+- **Sender:** both ends come from the same wallet, or from the same contract when no victim used that contract. Many people share public routers, so sharing one proves nothing.
+
+An attack is a strong suspicion, not proof of intent.
+
+It misses attacks that:
+
+- are spread over several blocks or pools,
+- buy and sell from unrelated wallets and contracts,
+- split the sale into parts that do not match the purchase,
+- happen on other exchanges.
+
+## Tests
+
+```
+npm test
+```
+
+They run against swaps recorded from the real chain (`test/blocks.json`).
 
 ## License
-This project is licensed under the MIT License.
+
+MIT
