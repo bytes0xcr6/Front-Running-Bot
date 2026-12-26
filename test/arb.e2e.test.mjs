@@ -7,7 +7,9 @@ import { encodeFunctionData, parseAbi } from "viem";
 import { Bot } from "../arb/bot.mjs";
 import { ALL_TOPICS } from "../arb/events.mjs";
 import { artifact, executeData, rehearse } from "../arb/executor.mjs";
-import { ABI, logsByBlock, market, startChain, units } from "./helpers/chain.mjs";
+import { sendTrade } from "../arb/send.mjs";
+import { deploy } from "../scripts/deploy.mjs";
+import { ABI, KEYS, logsByBlock, market, startChain, units } from "./helpers/chain.mjs";
 
 const OWNER = 1; // wallet that receives the profit
 const OPERATOR = 2; // wallet the bot signs with
@@ -27,15 +29,15 @@ const balance = (token, holder) => chain.read(token, ABI.token, "balanceOf", [ho
 const blockNumber = async () => Number(await chain.client.getBlockNumber());
 
 /** A bot that has read every event since `fromBlock`. Returns it and what it confirmed last. */
-async function scan(fromBlock, { bases, minNetUsd = 0.01 } = {}) {
+async function scan(fromBlock, { bases, minNetUsd = 0.01, upTo = Infinity } = {}) {
   const settings = { native: W, nativeUsdHint: 2000, bases: bases ?? { [W]: { symbol: "WETH", decimals: 18, stable: false } } };
   const account = { executor, from: chain.addresses[OPERATOR], pretend: false };
   const bot = new Bot(chain.rpc, settings, account, { multicall: m.multicall, minNetUsd });
   bot.engine.gasPrice = 1_000_000_000n;
+  // Trades are rehearsed on the block they were found in: what counts is what the bot finds in the newest one.
   let confirmed = [];
   for (const logs of await logsByBlock(chain, ALL_TOPICS, fromBlock)) {
-    const found = await bot.onLogs(logs);
-    if (found.length) confirmed = found;
+    if (Number(logs[0].blockNumber) <= upTo) confirmed = await bot.onLogs(logs);
   }
   return { bot, confirmed };
 }
@@ -126,7 +128,7 @@ describe("finds and executes arbitrage", () => {
     const { bot, confirmed } = await scan(start);
     assert.equal(confirmed.length, 1);
     const known = bot.book.pools.get(pool).ticks;
-    assert.ok(known.list.length >= 10, "the bot read where the pool's liquidity changes");
+    assert.ok(known.list.length >= 5, "the bot read where the pool's liquidity changes near the price");
     await assertExact(confirmed[0]);
     const [, tickAfter] = await chain.read(pool, ABI.pool, "slot0");
     const crossed = known.list.filter((t) => (t > tickBefore) !== (t > tickAfter)).length;
@@ -141,7 +143,7 @@ describe("finds and executes arbitrage", () => {
     await m.v2Swap(pair, W, units(0.01));
     await m.v3Swap(pool, W, units(0.001));
     const { bot } = await scan(start); // loads the pool's ticks
-    assert.equal(bot.book.pools.get(pool).ticks.list.length, 2);
+    assert.equal(bot.book.pools.get(pool).ticks.list.length, 0, "no tick in use near the price yet");
 
     // Positions created after the bot loaded the pool reach it as events only.
     const from = await blockNumber();
@@ -154,9 +156,90 @@ describe("finds and executes arbitrage", () => {
       const found = await bot.onLogs(logs);
       if (found.length) confirmed = found;
     }
-    assert.equal(bot.book.pools.get(pool).ticks.list.length, 7, "three positions add five ticks (two share one)");
+    assert.equal(bot.book.pools.get(pool).ticks.list.length, 3, "three positions add three ticks near the price (two share one, two are far away)");
     assert.equal(confirmed.length, 1);
     await assertExact(confirmed[0]);
+  });
+
+  test("judges a trade on the block it has seen, whatever the node has moved on to", async () => {
+    const start = await blockNumber();
+    const X = await m.token("X");
+    const cheap = await m.v2Pair(W, X, units(100), units(100_000), 0);
+    const dear = await m.v2Pair(W, X, units(100), units(105_000), 1);
+    await m.v2Swap(cheap, W, units(0.01));
+    await m.v2Swap(dear, W, units(0.01));
+    const seen = await blockNumber();
+    const first = await scan(start);
+    await execute(first.confirmed[0]); // the chain moves on: the gap is closed
+
+    // A bot whose events only reach `seen` is right about that block, to the last unit...
+    const { bot, confirmed } = await scan(start, { upTo: seen });
+    assert.equal(bot.block, seen);
+    assert.equal(confirmed.length, 1);
+    assert.equal(confirmed[0].profit, confirmed[0].predicted);
+    assert.equal(confirmed[0].profit, first.confirmed[0].profit);
+    // ...and the node's newest block says what sending it now would do.
+    const account = { executor, from: chain.addresses[OPERATOR], pretend: false };
+    const now = await rehearse(chain.rpc, account, confirmed[0].cycle, confirmed[0].amountIn);
+    assert.equal(now.error, "Unprofitable");
+    assert.ok(now.reverted && now.have < now.needed);
+    // A block the node does not have is not a revert: the caller can tell the two apart.
+    const future = await rehearse(chain.rpc, account, confirmed[0].cycle, confirmed[0].amountIn, { block: seen + 1000, tries: 2, waitMs: 1 });
+    assert.ok(future.error && !future.reverted);
+  });
+
+  test("notices that a V3 pool's fee is no longer the one it knew, and works the trade out again", async () => {
+    const X = await m.token("X");
+    const pair = await m.v2Pair(W, X, units(100), units(100_000), 0);
+    const pool = await m.v3Pool(W, X, units(1), units(1050));
+    const start = await blockNumber();
+    await m.v2Swap(pair, W, units(0.01));
+    await m.v3Swap(pool, W, units(0.001));
+    const { bot } = await scan(start);
+
+    // As on exchanges whose fee moves with the market: the bot's figure is out of date.
+    const known = bot.book.pools.get(pool);
+    assert.equal(known.fee, 3000n);
+    known.fee = 500n;
+    known.feeReadAt = 0;
+    const from = await blockNumber();
+    await m.v2Swap(pair, W, units(0.01));
+    let confirmed = [];
+    for (const logs of await logsByBlock(chain, ALL_TOPICS, from + 1)) confirmed = await bot.onLogs(logs);
+
+    assert.equal(known.fee, 3000n, "read again from the pool");
+    assert.ok(known.feeMoves, "and from now on read before every trade through it");
+    assert.equal(confirmed.length, 1);
+    await assertExact(confirmed[0]);
+  });
+
+  test("sends the trade the way live mode does, and reports a rival getting there first", async () => {
+    const start = await blockNumber();
+    const X = await m.token("X");
+    const cheap = await m.v2Pair(W, X, units(100), units(100_000), 0);
+    const dear = await m.v2Pair(W, X, units(100), units(105_000), 1);
+    await m.v2Swap(cheap, W, units(0.01));
+    await m.v2Swap(dear, W, units(0.01));
+    const { bot, confirmed } = await scan(start);
+    const [trade] = confirmed;
+    const owner = chain.addresses[OWNER];
+    const had = await balance(W, owner);
+    const how = { gasPrice: bot.engine.gasPrice, nativeUsd: bot.engine.nativeUsd, tipShare: 0.3, waitMs: 20 };
+    const operator = { wallet: chain.wallets[OPERATOR], rpc: chain.rpc, executor };
+
+    const sent = await sendTrade(operator, trade, how);
+    assert.equal(sent.ok, true);
+    assert.equal((await balance(W, owner)) - had, trade.profit);
+    assert.ok(sent.gasUsed <= (trade.gas * 13n) / 10n, "the gas limit covered it");
+    const transaction = await chain.client.getTransaction({ hash: sent.hash });
+    assert.ok(transaction.maxPriorityFeePerGas > 0n, "part of the profit is offered as a tip");
+    const tipUsd = (Number(transaction.maxPriorityFeePerGas * transaction.gas) / 1e18) * bot.engine.nativeUsd;
+    assert.ok(tipUsd <= trade.netUsd * 0.3 + 1e-9, "never more than the agreed share of the profit");
+
+    // The same trade again: the gap is closed, as if a rival had been faster.
+    const again = await sendTrade(operator, trade, how);
+    assert.equal(again.ok, false);
+    assert.equal((await balance(W, owner)) - had, trade.profit, "nothing more is gained and nothing is lost but gas");
   });
 
   test("between two V3 pools with different fees", async () => {
@@ -365,6 +448,14 @@ describe("keeps the money safe", () => {
     await chain.write(OWNER, executor, artifact.abi, "setOperator", [stranger]);
     assert.equal((await chain.read(executor, artifact.abi, "operator")).toLowerCase(), stranger);
     await chain.write(OWNER, executor, artifact.abi, "setOperator", [chain.addresses[OPERATOR]]);
+  });
+
+  test("the deploy script deploys the contract with the owner and operator it was given", async () => {
+    const [owner, operator] = [chain.addresses[OWNER], chain.addresses[OPERATOR]];
+    const deployed = await deploy({ rpcUrl: chain.url, privateKey: KEYS[STRANGER], owner, operator, chainId: 31337 });
+    assert.equal((await chain.read(deployed.address, artifact.abi, "owner")).toLowerCase(), owner);
+    assert.equal((await chain.read(deployed.address, artifact.abi, "operator")).toLowerCase(), operator);
+    await assert.rejects(deploy({ rpcUrl: chain.url, privateKey: KEYS[STRANGER], chainId: 1 }), /chain 31337, expected 1/, "refuses the wrong network");
   });
 
   test("the committed build matches the source", async () => {

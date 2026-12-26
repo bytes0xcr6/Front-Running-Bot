@@ -105,9 +105,10 @@ const MAX_STEPS = 60;
  * when the swap would go further than what we know about the pool.
  *
  * What we know: always the current tick-spacing interval. If the pool's ticks
- * have been loaded (`pool.ticks`, see loader.mjs), every interval in the
- * loaded range, so the swap may cross ticks where liquidity changes. A swap
- * that runs out of known ground marks the pool with `wantsTicks`.
+ * have been loaded (`pool.ticks`, see loader.mjs), every tick from
+ * `ticks.first` to `ticks.last` (counted in tick spacings), so the swap may
+ * cross ticks where liquidity changes. A swap that runs out of known ground
+ * marks the pool with `wantsTicks`.
  */
 export function v3Swap(pool, zeroForOne, amountIn) {
   const { fee, spacing, ticks } = pool;
@@ -119,20 +120,24 @@ export function v3Swap(pool, zeroForOne, amountIn) {
     const interval = Math.floor(tick / spacing);
     let next;
     let crossed = null;
+    let blind = !ticks; // true when we do not know what lies beyond this step's stop
     if (!ticks) {
       next = (zeroForOne ? interval : interval + 1) * spacing; // the end of the only interval we know
     } else if (zeroForOne) {
-      const wordStart = Math.floor(interval / WORD) * WORD;
-      if (wordStart < ticks.first) break;
-      next = wordStart * spacing;
+      const edge = ticks.first * spacing; // the lowest tick we know about
+      if (interval * spacing < edge) break;
+      next = Math.floor(interval / WORD) * WORD * spacing;
       const i = lastAtOrBelow(ticks.list, interval * spacing);
       if (i >= 0 && ticks.list[i] >= next) crossed = ticks.at.get((next = ticks.list[i]));
+      // A swap that ends before the edge is the same wherever the pool would have stopped.
+      if (next < edge) [next, crossed, blind] = [edge, null, true];
     } else {
-      const wordEnd = Math.floor((interval + 1) / WORD) * WORD + WORD - 1;
-      if (wordEnd > ticks.last) break;
-      next = wordEnd * spacing;
+      const edge = ticks.last * spacing; // the highest tick we know about
+      if ((interval + 1) * spacing > edge) break;
+      next = (Math.floor((interval + 1) / WORD) * WORD + WORD - 1) * spacing;
       const i = lastAtOrBelow(ticks.list, (interval + 1) * spacing - 1) + 1;
       if (i < ticks.list.length && ticks.list[i] <= next) crossed = ticks.at.get((next = ticks.list[i]));
+      if (next > edge) [next, crossed, blind] = [edge, null, true];
     }
     const target = sqrtPriceAt(next);
     const lessFee = (remaining * (FEE_UNITS - fee)) / FEE_UNITS;
@@ -154,7 +159,7 @@ export function v3Swap(pool, zeroForOne, amountIn) {
     }
 
     // The swap reaches the stop and carries on beyond it, if we know what is there.
-    if (!ticks) break;
+    if (blind) break;
     out += zeroForOne ? amount1Delta(target, sqrtPrice, liquidity, false) : amount0Delta(sqrtPrice, target, liquidity, false);
     remaining -= toTarget + mulDivUp(toTarget, fee, FEE_UNITS - fee);
     sqrtPrice = target;
@@ -166,7 +171,40 @@ export function v3Swap(pool, zeroForOne, amountIn) {
   return null;
 }
 
+/**
+ * How much a V3 pool whose ticks are not loaded can take in one direction,
+ * after its fee, before the swap leaves the one interval we know: `v3Swap`
+ * gives up from this amount on. In floating point, and remembered on the
+ * pool until its price, tick or liquidity changes.
+ */
+export function v3Room(pool, zeroForOne) {
+  const { sqrtPrice, liquidity, tick } = pool;
+  if (pool.roomSqrtPrice !== sqrtPrice || pool.roomLiquidity !== liquidity || pool.roomTick !== tick) {
+    const start = Math.floor(tick / pool.spacing) * pool.spacing; // where the current interval starts
+    pool.room0 = Number(amount0Delta(sqrtPriceAt(start), sqrtPrice, liquidity, true));
+    pool.room1 = Number(amount1Delta(sqrtPrice, sqrtPriceAt(start + pool.spacing), liquidity, true));
+    pool.roomSqrtPrice = sqrtPrice;
+    pool.roomLiquidity = liquidity;
+    pool.roomTick = tick;
+  }
+  return zeroForOne ? pool.room0 : pool.room1;
+}
+
 // ---- Both kinds ----
+
+/**
+ * The share of a swap's input that is left after the pool's fee, in floating
+ * point (0.997 for a fee of 0.3%). Remembered on the pool for as long as its
+ * fee stays the same: turning a big integer into a number is slow, and this
+ * is asked millions of times per block.
+ */
+export function feeKeep(pool) {
+  if (pool.keepOfFee !== pool.fee || pool.keep === undefined) {
+    pool.keepOfFee = pool.fee;
+    pool.keep = 1 - Number(pool.fee) / Number(FEE_UNITS);
+  }
+  return pool.keep;
+}
 
 /** Output of swapping `amountIn` through `pool`, or null if we cannot tell. */
 export function swapOut(pool, zeroForOne, amountIn) {

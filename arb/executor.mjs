@@ -38,32 +38,46 @@ const revertReason = (error) => {
   const data = error?.data ?? error?.cause?.data ?? error?.cause?.cause?.data;
   if (typeof data === "string" && data.length >= 10) {
     try {
-      if (data.startsWith(ERROR_STRING)) return decodeAbiParameters([{ type: "string" }], "0x" + data.slice(10))[0].slice(0, 80);
-      return decodeErrorResult({ abi: artifact.abi, data }).errorName;
+      if (data.startsWith(ERROR_STRING)) return { reverted: true, error: decodeAbiParameters([{ type: "string" }], "0x" + data.slice(10))[0].slice(0, 80) };
+      const { errorName, args } = decodeErrorResult({ abi: artifact.abi, data });
+      // Unprofitable says how much the trade had to end with and how much it had.
+      return errorName === "Unprofitable" ? { reverted: true, error: errorName, needed: args[0], have: args[1] } : { reverted: true, error: errorName };
     } catch {}
   }
-  return (error?.shortMessage ?? error?.message ?? String(error)).split("\n")[0].slice(0, 160);
+  const message = (error?.shortMessage ?? error?.message ?? String(error)).split("\n")[0].slice(0, 160);
+  // Anything else that is not a revert is the node failing to run the call at all.
+  return { reverted: /revert/i.test(message) || (typeof data === "string" && data.length >= 10), error: message };
 };
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 /**
  * Runs the trade on the node without sending it. Returns { profit, gas } with
- * the exact profit the contract would make right now, or { error }.
+ * the exact profit the contract would make, or { error, reverted } (with
+ * `needed` and `have` when the trade would simply not pay). `reverted` is
+ * false when the node could not run the call at all.
  *
  * `rpc(method, params)` is a JSON-RPC caller. With `pretend`, the node is told
  * to act as if the contract were deployed at `executor` (state override).
- * `block` rehearses against an earlier block instead of the newest one.
+ * `block` is the block to rehearse on: a number, or "latest". A node that
+ * does not have that block yet is asked again a few times, `waitMs` apart.
  */
-export async function rehearse(rpc, { executor, from, pretend }, cycle, amountIn, { withGas = true, block = "latest" } = {}) {
+export async function rehearse(rpc, { executor, from, pretend }, cycle, amountIn, { withGas = true, block = "latest", tries = 4, waitMs = 40 } = {}) {
   const call = { from, to: executor, data: executeData(cycle, amountIn, 0n) };
   const override = pretend ? [{ [executor]: { code: codeFor(from) } }] : [];
-  try {
-    const [result, gas] = await Promise.all([
-      rpc("eth_call", [call, block, ...override]),
-      withGas ? rpc("eth_estimateGas", [call, block, ...override]).catch(() => null) : null,
-    ]);
-    const profit = decodeFunctionResult({ abi: artifact.abi, functionName: "execute", data: result });
-    return { profit, gas: gas ? BigInt(gas) : null };
-  } catch (error) {
-    return { error: revertReason(error) };
+  const tag = typeof block === "number" ? "0x" + block.toString(16) : block;
+  for (let attempt = 1; ; attempt++) {
+    try {
+      const [result, gas] = await Promise.all([
+        rpc("eth_call", [call, tag, ...override]),
+        withGas ? rpc("eth_estimateGas", [call, tag, ...override]).catch(() => null) : null,
+      ]);
+      const profit = decodeFunctionResult({ abi: artifact.abi, functionName: "execute", data: result });
+      return { profit, gas: gas ? BigInt(gas) : null };
+    } catch (error) {
+      const reason = revertReason(error);
+      if (reason.reverted || tag === "latest" || attempt >= tries) return reason;
+      await sleep(waitMs);
+    }
   }
 }

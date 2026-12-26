@@ -3,11 +3,23 @@
 import { decode } from "./events.mjs";
 import { lastAtOrBelow, v2ImpliedFee } from "./math.mjs";
 
-const pairKey = (a, b) => (a < b ? a + b : b + a);
+const NONE = [];
+
+// Every pool is given the same fields in the same order, whatever its kind, so
+// that the engine reads them all equally fast (it looks at millions of cycles).
+const blank = () => ({
+  address: undefined, ignored: false, strikes: 0, banned: undefined, v3: undefined,
+  token0: undefined, token1: undefined, factory: undefined, block: undefined, fee: undefined, spacing: undefined,
+  reserve0: undefined, reserve1: undefined, float0: undefined, float1: undefined, syncIndex: undefined,
+  sqrtPrice: undefined, tick: undefined, liquidity: undefined,
+  ticks: undefined, wantsTicks: undefined, noTicks: undefined, ticksAskedAt: undefined, positionsBlock: undefined,
+  feeMoves: undefined, feeReadAt: undefined,
+  keep: undefined, keepOfFee: undefined, room0: undefined, room1: undefined, roomSqrtPrice: undefined, roomLiquidity: undefined, roomTick: undefined,
+});
 
 export class Book {
   pools = new Map(); // address -> pool
-  byPair = new Map(); // both tokens -> pools trading them
+  byPair = new Map(); // token -> other token -> pools trading the two (both ways round)
   byToken = new Map(); // token -> pools trading it
   unknown = new Set(); // addresses seen in events whose details we still need
 
@@ -23,7 +35,7 @@ export class Book {
       this.pools.set(address, { address, ignored: true });
       return null;
     }
-    const pool = { address, ignored: false, strikes: 0, ...meta };
+    const pool = Object.assign(blank(), meta, { address, ignored: false, strikes: 0 });
     this.pools.set(address, pool);
     // Events that arrived before we knew the pool. They teach a V2 pair's fee,
     // and the ones newer than the state we read from the chain still apply.
@@ -37,20 +49,32 @@ export class Book {
       if (pool.v3) setV3State(pool, fresh.sqrtPrice, fresh.tick, fresh.liquidity);
       else Object.assign(pool, { reserve0: fresh.reserve0, reserve1: fresh.reserve1, float0: fresh.float0, float1: fresh.float1 });
     }
-    for (const [index, key] of [
-      [this.byPair, pairKey(pool.token0, pool.token1)],
-      [this.byToken, pool.token0],
-      [this.byToken, pool.token1],
-    ]) {
-      const list = index.get(key);
+    for (const token of [pool.token0, pool.token1]) {
+      const list = this.byToken.get(token);
       if (list) list.push(pool);
-      else index.set(key, [pool]);
+      else this.byToken.set(token, [pool]);
     }
+    // One list per pair, reachable from either token: looking a pair up is two lookups and builds no key.
+    let shared = this.byPair.get(pool.token0)?.get(pool.token1);
+    if (!shared) {
+      shared = [];
+      for (const [a, b] of [[pool.token0, pool.token1], [pool.token1, pool.token0]]) {
+        if (!this.byPair.has(a)) this.byPair.set(a, new Map());
+        this.byPair.get(a).set(b, shared);
+      }
+    }
+    shared.push(pool);
     return pool;
   }
 
+  /** The pools that trade these two tokens. Do not change the list. */
   pair(a, b) {
-    return this.byPair.get(pairKey(a, b)) ?? [];
+    return this.byPair.get(a)?.get(b) ?? NONE;
+  }
+
+  /** Records a pool's new fee (some V3 style pools change theirs as the market moves). */
+  setFee(pool, fee) {
+    pool.fee = fee; // what is worked out from the fee is checked against it on every use (math.mjs)
   }
 
   /**

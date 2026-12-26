@@ -63,8 +63,8 @@ async function launch(args, url, patient) {
 export async function startChain({ forkUrl, forkBlock } = {}) {
   const port = nextPort++;
   const args = ["--port", String(port), "--silent", "--block-base-fee-per-gas", "0", "--gas-price", "1000000000"];
-  // anvil paces its own requests to the node it copies from, which public nodes need.
-  if (forkUrl) args.push("--fork-url", forkUrl, "--chain-id", "31337", "--retries", "8", "--timeout", "20000");
+  // Ask the node as fast as it answers, and try again (waiting longer each time) when it says "too many requests".
+  if (forkUrl) args.push("--fork-url", forkUrl, "--chain-id", "31337", "--no-rate-limit", "--retries", "8", "--fork-retry-backoff", "400", "--timeout", "20000");
   if (forkBlock) args.push("--fork-block-number", String(forkBlock));
   const url = `http://127.0.0.1:${port}`;
   let child;
@@ -81,21 +81,34 @@ export async function startChain({ forkUrl, forkBlock } = {}) {
   const client = createPublicClient({ chain: foundry, transport, pollingInterval: 20 });
   const wallets = KEYS.map((key) => createWalletClient({ account: privateKeyToAccount(key), chain: foundry, transport }));
   const rpc = (method, params = []) => client.request({ method, params });
+  if (forkUrl) {
+    // The test keys are public, so on real chains their accounts are emptied by bots and may
+    // even have been turned into contracts: make them plain funded wallets in the copy.
+    for (const { account } of wallets) {
+      await rpc("anvil_setCode", [account.address, "0x"]);
+      await rpc("anvil_setBalance", [account.address, "0x" + (10n ** 22n).toString(16)]);
+    }
+  }
+
+  /**
+   * Waits for a transaction to be in a block. Asks for the receipt directly,
+   * again and again: this chain only makes a block when it gets a transaction,
+   * so waiting for "the next block" can wait forever.
+   */
+  const receiptOf = async (hash, what) => {
+    for (const deadline = Date.now() + 60_000; Date.now() < deadline; await new Promise((r) => setTimeout(r, 5))) {
+      const receipt = await client.getTransactionReceipt({ hash }).catch(() => null);
+      if (!receipt) continue;
+      if (receipt.status !== "success") throw new Error(what + " reverted");
+      return receipt;
+    }
+    throw new Error(what + " was not included in a block");
+  };
 
   /** Sends a transaction from wallet `from` and waits for it. Throws if it reverts. */
-  const send = async (from, request) => {
-    const hash = await wallets[from].sendTransaction({ gas: 12_000_000n, ...request });
-    const receipt = await client.waitForTransactionReceipt({ hash });
-    if (receipt.status !== "success") throw new Error("transaction reverted");
-    return receipt;
-  };
-  const write = (from, address, abi, functionName, args = []) =>
-    wallets[from].writeContract({ address, abi, functionName, args, gas: 12_000_000n }).then((hash) =>
-      client.waitForTransactionReceipt({ hash }).then((receipt) => {
-        if (receipt.status !== "success") throw new Error(functionName + " reverted");
-        return receipt;
-      }),
-    );
+  const send = async (from, request) => receiptOf(await wallets[from].sendTransaction({ gas: 12_000_000n, ...request }), "transaction");
+  const write = async (from, address, abi, functionName, args = []) =>
+    receiptOf(await wallets[from].writeContract({ address, abi, functionName, args, gas: 12_000_000n }), functionName);
   const deploy = async ({ abi, bytecode }, args = [], from = 0) => {
     const receipt = await send(from, { data: encodeDeployData({ abi, bytecode, args }) });
     return receipt.contractAddress.toLowerCase();

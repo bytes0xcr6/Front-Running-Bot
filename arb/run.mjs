@@ -7,7 +7,8 @@
 //
 // Settings (environment): RPC_HTTP, RPC_WS, MIN_NET_USD (default 0.02),
 // BACKFILL_SECONDS (default 300), TIP_SHARE (default 0.3), ARB_LOG (file for
-// one JSON line per opportunity).
+// one JSON line per opportunity), ARB_CAPTURE (file to record what the bot
+// sees, for npm run bench), SETTLE_MS (see chains.mjs).
 import { appendFileSync } from "node:fs";
 import { createWalletClient, http } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
@@ -15,8 +16,9 @@ import { Bot } from "./bot.mjs";
 import { CHAINS } from "./chains.mjs";
 import { ALL_TOPICS } from "./events.mjs";
 import { Capture } from "./capture.mjs";
-import { executeData, rehearse } from "./executor.mjs";
+import { rehearse } from "./executor.mjs";
 import { fetchLogs, httpRpc, watchBlocks } from "./node.mjs";
+import { sendTrade } from "./send.mjs";
 
 const args = process.argv.slice(2);
 const live = args.includes("--live");
@@ -55,15 +57,23 @@ if (live) {
 }
 
 const bot = new Bot(rpc, chain, account, { minNetUsd });
-// Why a trade the bot liked was turned down by the node. In a dry run, also ask
-// whether it would have worked on the block the bot was looking at: "ok" means
-// someone else took it first, anything else means the bot misjudged the pools.
+// Why a trade the bot liked was turned down by the node. Trades are rehearsed
+// on the block the bot was looking at, so a refusal means the bot had the pools
+// wrong (a token that taxes transfers, a fee it did not know...). With a node
+// that can only rehearse on its newest block, a dry run asks again later about
+// the bot's block: "ok" then means that someone else took the trade first.
 let current = "latest";
 const verdicts = { tooLate: 0, misjudged: 0 };
-bot.onReject = (c, why) => {
-  const entry = { event: "rejected", why, expectedNetUsd: +c.netUsd.toFixed(4), hops: c.cycle.length, pools: c.cycle.map((h) => h.pool.address) };
+bot.onReject = (c, why, result) => {
+  const entry = { event: "rejected", why, block: bot.block, expectedNetUsd: +c.netUsd.toFixed(4), hops: c.cycle.length, pools: c.cycle.map((h) => h.pool.address) };
+  // How far the trade fell short of what the bot expected it to end with, in millionths.
+  if (result?.have !== undefined) entry.shortPpm = Number(((c.amountIn + c.profit - result.have) * 1_000_000n) / (c.amountIn + c.profit));
   if (env.DEBUG) say(`rejected ($${c.netUsd.toFixed(3)} expected): ${why}`);
-  if (live || why.startsWith("pays")) return record(entry);
+  if (why.startsWith("pays")) return record(entry);
+  if (live || result?.block !== "latest") {
+    verdicts.misjudged++;
+    return record(entry);
+  }
   rehearse(rpc, account, c.cycle, c.amountIn, { withGas: false, block: current }).then((then) => {
     verdicts[then.error ? "misjudged" : "tooLate"]++;
     record({ ...entry, onOurBlock: then.error ?? "ok" });
@@ -102,12 +112,20 @@ try {
 const ready = [...bot.book.pools.values()].filter((p) => !p.ignored && !p.early).length;
 say(`${live ? "LIVE" : "dry run"}: ${ready} pools known after ${Date.now() - started} ms, min profit $${minNetUsd}`);
 
+const FEE_SWEEP_MS = 30_000;
+let newest = 0;
+let blocksSeen = 0;
+
 // Opportunities being followed: how long does each one stay available?
 const open = new Map();
 let busy = false; // live: one transaction at a time
 
-async function onBlock(number, logs) {
+async function onBlock(number, logs, arrivedAt) {
   const seenAt = Date.now();
+  if (number > newest) {
+    newest = number;
+    blocksSeen++;
+  }
   current = "0x" + number.toString(16);
   capture?.block(number, logs);
   const confirmed = await bot.onLogs(logs);
@@ -121,10 +139,11 @@ async function onBlock(number, logs) {
       netUsd: +trade.netUsd.toFixed(4),
       profitUsd: +trade.profitUsd.toFixed(4),
       gasUsd: +trade.gasUsd.toFixed(4),
-      decideMs: Date.now() - seenAt,
+      decideMs: Date.now() - seenAt, // working it out and rehearsing it
+      reactMs: Date.now() - arrivedAt, // since the first of the events arrived
     };
     if (!open.has(trade.key)) {
-      say(`#${number} +$${entry.netUsd} in ${entry.base} (gas $${entry.gasUsd}) ${route}, decided in ${entry.decideMs} ms`);
+      say(`#${number} +$${entry.netUsd} in ${entry.base} (gas $${entry.gasUsd}) ${route}, ${entry.reactMs} ms after the events arrived`);
       open.set(trade.key, { ...entry, trade, firstSeen: seenAt, lastOk: seenAt });
       record({ event: "found", ...entry });
     }
@@ -135,35 +154,24 @@ async function onBlock(number, logs) {
 async function send(trade, number) {
   busy = true;
   try {
-    const gas = ((trade.gas ?? 400_000n) * 13n) / 10n;
-    // Offer part of the expected profit as a tip, to be ordered ahead of rivals.
-    const tipWei = BigInt(Math.floor(((trade.netUsd * tipShare) / bot.engine.nativeUsd) * 1e18));
-    const tip = tipWei / gas;
-    const hash = await wallet.sendTransaction({
-      chain: null,
-      to: account.executor,
-      data: executeData(trade.cycle, trade.amountIn, 0n),
-      gas,
-      maxPriorityFeePerGas: tip,
-      maxFeePerGas: bot.engine.gasPrice * 2n + tip,
+    const sent = await sendTrade({ wallet, rpc, executor: account.executor }, trade, {
+      gasPrice: bot.engine.gasPrice,
+      nativeUsd: bot.engine.nativeUsd,
+      tipShare,
+      waitMs: Math.max(200, chain.blockSeconds * 500),
     });
-    say(`#${number} sent ${hash}`);
-    for (let i = 0; i < 60; i++) {
-      const receipt = await rpc("eth_getTransactionReceipt", [hash]);
-      if (receipt) {
-        const ok = receipt.status === "0x1";
-        say(`${hash} ${ok ? "SUCCEEDED" : "reverted (someone was faster)"} in block ${Number(receipt.blockNumber)}`);
-        record({ event: "sent", hash, ok, block: Number(receipt.blockNumber), expectedNetUsd: trade.netUsd });
-        break;
-      }
-      await new Promise((r) => setTimeout(r, Math.max(200, chain.blockSeconds * 500)));
-    }
+    const outcome = sent.ok === undefined ? "not seen in a block yet" : sent.ok ? `SUCCEEDED in block ${sent.block}` : `reverted in block ${sent.block} (someone was faster)`;
+    say(`#${number} sent ${sent.hash}: ${outcome}`);
+    record({ event: "sent", hash: sent.hash, ok: sent.ok, block: sent.block, expectedNetUsd: +trade.netUsd.toFixed(4) });
   } catch (error) {
     say("send failed:", error.shortMessage ?? error.message);
   } finally {
     busy = false;
   }
 }
+
+// Find the pools whose fee moves, wherever they are, and keep up with them.
+setInterval(() => bot.readFees(), FEE_SWEEP_MS).unref();
 
 // Dry run: check every second whether each opportunity is still there. One
 // that survives a few blocks is one a bot at this distance could have taken.
@@ -186,14 +194,14 @@ if (!live) {
 
 const summary = () => {
   const s = bot.stats;
-  const lost = live ? "" : ` (${verdicts.tooLate} taken by someone faster, ${verdicts.misjudged} misjudged)`;
-  say(`${s.blocks} blocks, ${s.logs} events, ${bot.book.pools.size} pools, ${s.candidates} candidates, ${s.confirmed} confirmed, ${s.failed} failed rehearsals${lost}`);
+  const why = verdicts.tooLate ? ` (${verdicts.tooLate} of them taken by someone faster)` : "";
+  say(`${blocksSeen} blocks, ${s.logs} events, ${bot.book.pools.size} pools, ${s.candidates} candidates, ${s.confirmed} confirmed, ${s.failed} refused by the node${why}`);
 };
 setInterval(summary, 60_000).unref();
 for (const signal of ["SIGINT", "SIGTERM"]) {
   process.on(signal, () => {
     summary();
-    record({ event: "stats", ...bot.stats, ...verdicts, pools: bot.book.pools.size, seconds: (Date.now() - started) / 1000 });
+    record({ event: "stats", ...bot.stats, blocks: blocksSeen, ...verdicts, pools: bot.book.pools.size, seconds: (Date.now() - started) / 1000 });
     capture?.save(env.ARB_CAPTURE);
     process.exit(0);
   });
@@ -201,6 +209,7 @@ for (const signal of ["SIGINT", "SIGTERM"]) {
 
 watchBlocks({
   ws: env.RPC_WS ?? chain.ws,
+  settleMs: Number(env.SETTLE_MS ?? chain.settleMs ?? 40),
   rpc,
   topics: ALL_TOPICS,
   logChunk: chain.logChunk,

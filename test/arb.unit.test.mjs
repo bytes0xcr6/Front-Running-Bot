@@ -102,6 +102,40 @@ describe("V3 pool arithmetic", () => {
     assert.equal(v3Swap({ ...pool(), liquidity: 0n }, true, E18), null);
   });
 
+  describe("with the pool's ticks loaded", () => {
+    // Spacing 10, price in the interval that starts at tick 1000, and what we know reaches 50 ticks each side.
+    const loaded = (list = [], at = new Map()) => ({ ...v3Meta(W, X, 1000, 10n ** 24n), ticks: { list, at, first: 95, last: 106, block: 0, readUntil: 0 } });
+    const amount = 15n * 10n ** 20n; // moves the price some 30 ticks
+
+    test("crosses ticks where nothing changes as if they were not there", () => {
+      const wide = v3Meta(W, X, 1000, 10n ** 24n, 500n, 2000); // the same pool seen as one wide interval
+      const narrow = loaded();
+      wide.sqrtPrice = narrow.sqrtPrice;
+      for (const zeroForOne of [true, false]) {
+        const got = v3Swap(narrow, zeroForOne, amount);
+        assert.deepEqual(got, v3Swap(wide, zeroForOne, amount));
+        assert.ok(Math.abs(Number(got.sqrtPrice - narrow.sqrtPrice)) / Number(narrow.sqrtPrice) > 0.001, "the price left its interval");
+      }
+    });
+
+    test("counts the liquidity that starts or stops at each tick it crosses", () => {
+      const plain = v3Swap(loaded(), true, amount).out;
+      // Going down through tick 990 the pool gains as much liquidity again, or loses half of it.
+      const deeper = v3Swap(loaded([990], new Map([[990, { gross: 10n ** 24n, net: -(10n ** 24n) }]])), true, amount).out;
+      const thinner = v3Swap(loaded([990], new Map([[990, { gross: 5n * 10n ** 23n, net: 5n * 10n ** 23n }]])), true, amount).out;
+      assert.ok(deeper > plain && plain > thinner);
+      // Going up the same tick is never met.
+      assert.deepEqual(v3Swap(loaded([990], new Map([[990, { gross: 1n, net: 1n }]])), false, amount), v3Swap(loaded(), false, amount));
+    });
+
+    test("stops where what it knows ends, and asks for more", () => {
+      const p = loaded();
+      assert.equal(v3Swap(p, true, 10n ** 23n), null);
+      assert.equal(p.wantsTicks, true);
+      assert.ok(v3Swap(p, true, 2n * 10n ** 21n), "but still trades up to there");
+    });
+  });
+
   test("a round trip always loses", () => {
     const p = pool();
     const there = v3Swap(p, true, E18);

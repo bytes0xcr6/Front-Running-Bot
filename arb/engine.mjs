@@ -1,11 +1,12 @@
 // Turns a block's events into a ranked list of trades worth rehearsing.
 import { usable } from "./book.mjs";
-import { bestTrade, cyclesThrough } from "./cycles.mjs";
+import { bestTrade, eachCycle, markShallow, outlook } from "./cycles.mjs";
 
 // Rough gas per trade, used only to rank; the rehearsal measures the real figure.
 const GAS_BASE = 90_000;
 const GAS_V2_HOP = 80_000;
 const GAS_V3_HOP = 110_000;
+const hopGas = (pool) => (pool.v3 ? GAS_V3_HOP : GAS_V2_HOP);
 
 export class Engine {
   /**
@@ -42,6 +43,7 @@ export class Engine {
           const tokenIs0 = pool.token0 === token;
           const tokenSide = (tokenIs0 ? pool.float0 : pool.float1) / 10 ** bases[token].decimals;
           const stableSide = (tokenIs0 ? pool.float1 : pool.float0) / 10 ** bases[stable].decimals;
+          if (!(tokenSide > 0 && stableSide > 0)) continue; // empty or unreadable: it would price the token at nothing
           if (!best || tokenSide > best.depth) best = { depth: tokenSide, price: stableSide / tokenSide };
         }
       }
@@ -56,10 +58,28 @@ export class Engine {
   }
 
   gasUsd(cycle) {
-    if (this.nativeUsd == null) return null;
     let gas = GAS_BASE;
-    for (const { pool } of cycle) gas += pool.v3 ? GAS_V3_HOP : GAS_V2_HOP;
+    for (const { pool } of cycle) gas += hopGas(pool);
+    return this.#usdOfGas(gas);
+  }
+
+  #usdOfGas(gas) {
+    if (this.nativeUsd == null) return null;
     return (gas * Number(this.gasPrice) * this.nativeUsd) / 1e18;
+  }
+
+  /**
+   * True when the cycle cannot pay for its gas whatever the size of the
+   * trade, and has been dealt with: nearly every cycle that wins anything at
+   * all ends here, without any exact math. `sized` is its `outlook`.
+   */
+  #hopeless(base, sized, a, aZeroForOne, b, bZeroForOne, c, cZeroForOne) {
+    // With loaded ticks a trade can do better than the outlook says.
+    if (a.ticks || b.ticks || (c !== null && c.ticks)) return false;
+    const mostUsd = this.usd(base, sized.atMost);
+    const gasUsd = this.#usdOfGas(GAS_BASE + hopGas(a) + hopGas(b) + (c === null ? 0 : hopGas(c)));
+    if (mostUsd !== null && gasUsd !== null && !(mostUsd - gasUsd < this.minNetUsd)) return false;
+    return markShallow(a, aZeroForOne, b, bZeroForOne, c, cZeroForOne, sized.input);
   }
 
   /**
@@ -80,25 +100,33 @@ export class Engine {
     this.updatePrices();
     const seen = new Set();
     const found = [];
-    for (const pool of changed) {
-      for (const base of this.bases) {
-        for (const cycle of cyclesThrough(this.book, pool, base)) {
-          const key = cycle.map((h) => h.pool.address + (h.zeroForOne ? "0" : "1")).join("");
-          if (seen.has(key)) continue;
+    let base;
+    const consider = (a, aZeroForOne, b, bZeroForOne, c, cZeroForOne) => {
+      const sized = outlook(a, aZeroForOne, b, bZeroForOne, c, cZeroForOne);
+      if (sized !== null && !this.#hopeless(base, sized, a, aZeroForOne, b, bZeroForOne, c, cZeroForOne)) {
+        const cycle = [{ pool: a, zeroForOne: aZeroForOne }, { pool: b, zeroForOne: bZeroForOne }];
+        if (c !== null) cycle.push({ pool: c, zeroForOne: cZeroForOne });
+        const key = cycle.map((h) => h.pool.address + (h.zeroForOne ? "0" : "1")).join("");
+        if (!seen.has(key)) {
           seen.add(key);
           const trade = bestTrade(cycle);
-          for (const { pool: hop } of cycle) {
-            if (hop.wantsTicks) this.thirsty.add(hop); // a paying trade ran out of what we know of this pool
+          if (trade) {
+            const profitUsd = this.usd(base, trade.profit);
+            const gasUsd = this.gasUsd(cycle);
+            if (profitUsd !== null && gasUsd !== null) {
+              const netUsd = profitUsd - gasUsd;
+              if (!(netUsd < this.minNetUsd)) found.push({ key, cycle, base, ...trade, profitUsd, gasUsd, netUsd });
+            }
           }
-          if (!trade) continue;
-          const profitUsd = this.usd(base, trade.profit);
-          const gasUsd = this.gasUsd(cycle);
-          if (profitUsd === null || gasUsd === null) continue;
-          const netUsd = profitUsd - gasUsd;
-          if (netUsd < this.minNetUsd) continue;
-          found.push({ key, cycle, base, ...trade, profitUsd, gasUsd, netUsd });
         }
       }
+      // A trade ran out of what we know of these pools.
+      if (a.wantsTicks) this.thirsty.add(a);
+      if (b.wantsTicks) this.thirsty.add(b);
+      if (c !== null && c.wantsTicks) this.thirsty.add(c);
+    };
+    for (const pool of changed) {
+      for (base of this.bases) eachCycle(this.book, pool, base, consider);
     }
     found.sort((a, b) => b.netUsd - a.netUsd);
     const taken = new Set();

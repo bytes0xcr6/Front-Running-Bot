@@ -2,13 +2,14 @@
 // and it answers with the trades it rehearsed successfully on the node.
 import { Book, usable } from "./book.mjs";
 import { Engine } from "./engine.mjs";
-import { describePools, loadTicks } from "./loader.mjs";
+import { describePools, loadTicks, readFees } from "./loader.mjs";
 import { rehearse } from "./executor.mjs";
 
 const STRIKES_TO_BAN = 3;
 const BAN_MS = 10 * 60_000;
 const TICKS_PER_BLOCK = 8; // V3 pools whose ticks are loaded in one go
 const TICKS_PAUSE_MS = 3000; // before asking again for the same pool
+const FEE_CHECK_MS = 60_000; // how often to read again the fee of a V3 pool whose fee has never moved
 
 export class Bot {
   /**
@@ -27,6 +28,8 @@ export class Bot {
     this.book = new Book();
     this.engine = new Engine(this.book, chain, { minNetUsd });
     this.benched = []; // pools set aside because their trades keep failing, oldest first
+    this.block = 0; // the newest block whose events we have seen
+    this.blockTags = true; // false once the node has shown it cannot rehearse on a given block
     this.stats = { blocks: 0, logs: 0, candidates: 0, rehearsed: 0, confirmed: 0, failed: 0 };
   }
 
@@ -38,14 +41,67 @@ export class Bot {
     for (const log of logs) {
       const pool = this.book.apply(log);
       if (pool) changed.add(pool);
+      this.block = Math.max(this.block, Number(log.blockNumber));
     }
     for (const pool of await this.learn([...this.book.unknown])) changed.add(pool);
     this.#unbench();
     let candidates = this.engine.evaluate(changed);
     if (await this.#loadTicks()) candidates = this.engine.evaluate(changed);
+    this.#followFees(changed);
+    // Rehearse right away, and meanwhile make sure of the fees the trades were worked out
+    // with. Almost always they are right; when one is not, work out the trades again.
+    const rehearseAll = () => Promise.all(candidates.slice(0, this.maxRehearsals).map((c) => this.#rehearse(c)));
+    let [results, feesChanged] = await Promise.all([rehearseAll(), this.#makeSureOfFees(candidates)]);
+    if (feesChanged) {
+      candidates = this.engine.evaluate(changed);
+      results = await rehearseAll();
+    }
     this.stats.candidates += candidates.length;
-    const confirmed = await Promise.all(candidates.slice(0, this.maxRehearsals).map((c) => this.confirm(c)));
-    return confirmed.filter(Boolean);
+    return results.map(([candidate, result]) => this.#judge(candidate, result)).filter(Boolean);
+  }
+
+  /**
+   * Some V3 style pools change their fee as the market moves (Aerodrome
+   * Slipstream does, from one block to the next). Before rehearsing, reads
+   * again the fee of the pools known to do so, and now and then of the others,
+   * which is how the first kind is found. Returns true if any fee had changed.
+   */
+  async #makeSureOfFees(candidates) {
+    const now = Date.now();
+    const pools = new Set();
+    for (const { cycle } of candidates.slice(0, this.maxRehearsals)) {
+      for (const { pool } of cycle) {
+        if (pool.v3 && (pool.feeMoves || now - (pool.feeReadAt ?? 0) > FEE_CHECK_MS)) pools.add(pool);
+      }
+    }
+    return pools.size > 0 && (await this.readFees([...pools], this.block)) > 0;
+  }
+
+  /** Without waiting: when pools whose fee moves have traded, reads their new fee for the blocks to come. */
+  #followFees(changed) {
+    if (this.followingFees) return; // one request at a time
+    const pools = [...changed].filter((pool) => pool.v3 && pool.feeMoves);
+    if (pools.length === 0) return;
+    this.followingFees = this.readFees(pools, this.block).finally(() => (this.followingFees = null));
+  }
+
+  /**
+   * Reads again the fee of these pools (all the V3 style pools if none are
+   * given) and returns how many had changed. Never fails: a node that does
+   * not answer leaves the fees as they were.
+   */
+  async readFees(pools = [...this.book.pools.values()].filter((pool) => pool.v3), atLeastBlock = 0) {
+    try {
+      const changes = await readFees(this.rpc, pools, this.multicall, atLeastBlock);
+      for (const [pool, fee] of changes) {
+        this.book.setFee(pool, fee);
+        pool.feeMoves = true;
+      }
+      this.stats.feeChanges = (this.stats.feeChanges ?? 0) + changes.length;
+      return changes.length;
+    } catch {
+      return 0;
+    }
   }
 
   /**
@@ -58,9 +114,10 @@ export class Bot {
     const pools = [];
     for (const pool of this.engine.thirsty) {
       pool.wantsTicks = false;
-      const word = Math.floor(Math.floor(pool.tick / pool.spacing) / 256);
       if (pool.noTicks || now - (pool.ticksAskedAt ?? 0) < TICKS_PAUSE_MS) continue;
-      if (pool.ticks && pool.ticks.word === word) continue; // the price is still inside what we loaded: the trade was simply too big
+      // If the price is still near where we loaded, the trade was simply too big: nothing new to read.
+      const moved = pool.ticks ? Math.abs(Math.floor(pool.tick / pool.spacing) - pool.ticks.centre) : Infinity;
+      if (moved <= pool.ticks?.reach / 2) continue;
       if (pools.length < TICKS_PER_BLOCK) pools.push(pool);
     }
     this.engine.thirsty.clear();
@@ -92,16 +149,35 @@ export class Bot {
   }
 
   /**
-   * Rehearses a candidate on the node. Returns it with the exact profit and
-   * gas, or null if the node says it would fail or would not pay for its gas.
+   * Rehearses a candidate on the node: [candidate, { profit, gas } or { error }].
+   *
+   * It is rehearsed on the block the bot has seen, not on the node's newest:
+   * a node is often a block behind or ahead of the events, and the answer
+   * would then be about another market. Some nodes cannot do that: with
+   * those, the newest block has to do.
    */
-  async confirm(candidate) {
+  async #rehearse(candidate) {
     this.stats.rehearsed++;
-    const result = await rehearse(this.rpc, this.account, candidate.cycle, candidate.amountIn);
+    const run = (block) => rehearse(this.rpc, this.account, candidate.cycle, candidate.amountIn, { block });
+    if (!this.blockTags || this.block === 0) return [candidate, { ...(await run("latest")), block: "latest" }];
+    const result = await run(this.block);
+    if (!result.error || result.reverted) {
+      this.refusals = 0;
+      return [candidate, { ...result, block: this.block }];
+    }
+    if (++this.refusals >= 3) this.blockTags = false;
+    return [candidate, { ...(await run("latest")), block: "latest" }];
+  }
+
+  /**
+   * Returns a rehearsed candidate with its exact profit and gas, or null if
+   * the node said it would fail or it would not pay for its gas.
+   */
+  #judge(candidate, result) {
     if (result.error) {
       this.stats.failed++;
       this.#strike(candidate);
-      this.onReject?.(candidate, result.error);
+      this.onReject?.(candidate, result.error, result);
       return null;
     }
     for (const { pool } of candidate.cycle) pool.strikes = 0;

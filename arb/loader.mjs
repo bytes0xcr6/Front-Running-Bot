@@ -98,7 +98,8 @@ function describe(got, block) {
 
 const TICK_BITMAP = "0x5339c296"; // tickBitmap(int16)
 const TICKS = "0xf30dba93"; // ticks(int24): liquidityGross, liquidityNet, ...
-const WORDS_EACH_SIDE = 1; // bitmap words read around the current price (256 tick spacings each)
+const REACH_TICKS = 300; // how far each side of the price to read: 300 ticks are about 3% in price
+const MIN_REACH = 3; // and never fewer than this many tick spacings
 const TICK_CALLS = 150; // calls per request, to stay under the reply size public nodes allow
 
 const int = (value) => BigInt.asUintN(256, BigInt(value)).toString(16).padStart(64, "0");
@@ -116,15 +117,21 @@ async function aggregate(rpc, multicall, calls) {
  * points instead of stopping at the first one:
  *
  *   { list: sorted ticks, at: Map tick -> { gross, net }, first, last: the
- *     tick-spacing intervals covered, word: where the window is centred,
- *     block, readUntil: the blocks between which it was read }
+ *     range of ticks known, counted in tick spacings, centre, reach: where the window is
+ *     centred and how far it was meant to reach each side, block, readUntil:
+ *     the blocks between which it was read }
  *
  * A pool that does not answer like a Uniswap V3 pool is marked `noTicks`.
  */
 export async function loadTicks(rpc, pools, multicall = MULTICALL) {
   const windows = pools.map((pool) => {
-    const word = Math.floor(Math.floor(pool.tick / pool.spacing) / 256);
-    return { pool, word, words: Array.from({ length: 2 * WORDS_EACH_SIDE + 1 }, (_, i) => word - WORDS_EACH_SIDE + i) };
+    // The pool keeps one bit per interval, in words of 256: read the words that cover the reach.
+    const centre = Math.floor(pool.tick / pool.spacing);
+    const reach = Math.max(MIN_REACH, Math.ceil(REACH_TICKS / pool.spacing));
+    const [first, last] = [centre - reach, centre + reach + 1];
+    const from = Math.floor(first / 256);
+    const to = Math.floor(last / 256);
+    return { pool, centre, reach, first, last, words: Array.from({ length: to - from + 1 }, (_, i) => from + i) };
   });
   // First the bitmaps: which ticks are in use.
   const bitmaps = await aggregate(
@@ -133,14 +140,16 @@ export async function loadTicks(rpc, pools, multicall = MULTICALL) {
     windows.flatMap(({ pool, words }) => words.map((w) => ({ target: pool.address, allowFailure: true, callData: TICK_BITMAP + int(w) }))),
   );
   const wanted = []; // [window, tick]
-  windows.forEach((window, i) => {
+  let next = 0; // position of the next answer
+  windows.forEach((window) => {
     window.found = [];
-    window.words.forEach((w, j) => {
-      const result = bitmaps.results[i * window.words.length + j];
+    window.words.forEach((w) => {
+      const result = bitmaps.results[next++];
       if (!result.success || result.returnData.length < 66) return (window.failed = true);
       const bits = BigInt(result.returnData.slice(0, 66));
       for (let bit = 0; bit < 256; bit++) {
-        if ((bits >> BigInt(bit)) & 1n) window.found.push((w * 256 + bit) * window.pool.spacing);
+        const index = w * 256 + bit;
+        if (index >= window.first && index <= window.last && (bits >> BigInt(bit)) & 1n) window.found.push(index * window.pool.spacing);
       }
     });
     if (!window.failed) for (const tick of window.found) wanted.push([window, tick]);
@@ -162,7 +171,7 @@ export async function loadTicks(rpc, pools, multicall = MULTICALL) {
     });
   }
   for (const window of windows) {
-    const { pool, word: centre, words } = window;
+    const { pool, centre, reach, first, last } = window;
     if (window.failed) {
       pool.noTicks = true;
       continue;
@@ -172,11 +181,46 @@ export async function loadTicks(rpc, pools, multicall = MULTICALL) {
     pool.ticks = {
       list: window.found, // ascending: words and bits were read in order
       at: window.at ?? new Map(),
-      first: words[0] * 256,
-      last: words.at(-1) * 256 + 255,
-      word: centre,
+      first,
+      last,
+      centre,
+      reach,
       block: bitmaps.block,
       readUntil,
     };
   }
+}
+
+// ---- Fees of V3 style pools ----
+
+const FEE = "0xddca3f43"; // fee()
+
+/**
+ * Reads the current fee of these V3 style pools. On Uniswap V3 a pool's fee
+ * never changes, but on others (Aerodrome Slipstream) it moves with the
+ * market, from one block to the next. Returns [pool, fee] for each pool whose
+ * fee is not the one we had, and notes on every pool when it was read. The
+ * answer must be as of `atLeastBlock` or later.
+ */
+export async function readFees(rpc, pools, multicall = MULTICALL, atLeastBlock = 0) {
+  const changes = [];
+  for (let from = 0; from < pools.length; from += TICK_CALLS) {
+    const batch = pools.slice(from, from + TICK_CALLS);
+    const calls = batch.map((pool) => ({ target: pool.address, allowFailure: true, callData: FEE }));
+    // A node that is a block behind would answer with yesterday's fee: give it a moment to catch up.
+    let answer = await aggregate(rpc, multicall, calls);
+    for (let tries = 1; answer.block < atLeastBlock && tries < 5; tries++) {
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      answer = await aggregate(rpc, multicall, calls);
+    }
+    const { results } = answer;
+    const now = Date.now();
+    batch.forEach((pool, i) => {
+      const fee = results[i].success ? word(results[i].returnData, 0) : null;
+      if (fee === null) return;
+      pool.feeReadAt = now;
+      if (fee !== pool.fee) changes.push([pool, fee]);
+    });
+  }
+  return changes;
 }

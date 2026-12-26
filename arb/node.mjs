@@ -63,21 +63,28 @@ export function groupByBlock(logs) {
 }
 
 /**
- * Calls onBlock(number, logs) for every new block that has pool events, in
- * order. With a WebSocket URL the events are pushed by the node; a block is
- * handed over as soon as an event of a later block arrives or `settleMs`
- * pass without more events. Without one, the node is polled.
+ * Calls onBlock(number, logs, seenAt) with the pool events of new blocks, in
+ * order. `seenAt` is when the first of those events arrived (Date.now()).
+ *
+ * With a WebSocket URL the node pushes the events. They arrive in bursts, and
+ * a block's events can come in several bursts a few milliseconds apart, so
+ * each burst is handed over as soon as `settleMs` pass without another event:
+ * onBlock can be called more than once for the same block. Waiting for the
+ * whole block would cost tens of milliseconds on every block. Without a
+ * WebSocket URL, the node is polled. It is also polled, every `quietMs`, while
+ * the WebSocket delivers nothing: public nodes sometimes stay connected and
+ * stop sending events.
  *
  * Returns a function that stops the stream.
  */
-export function watchBlocks({ ws, rpc, topics, onBlock, onStatus = () => {}, settleMs = 40, pollMs = 500, logChunk = 100 }) {
+export function watchBlocks({ ws, rpc, topics, onBlock, onStatus = () => {}, settleMs = 40, pollMs = 500, quietMs = 3000, logChunk = 100 }) {
   let stopped = false;
-  let lastBlock = 0; // newest block already handed over
+  let lastBlock = 0; // newest block handed over, whole or in part
+  let wholeUntil = 0; // newest block handed over whole, by polling: its events must not be taken again from the WebSocket
   let queue = Promise.resolve();
-  const deliver = (number, logs) => {
-    if (number <= lastBlock) return;
-    lastBlock = number;
-    queue = queue.then(() => onBlock(number, logs)).catch((error) => onStatus("error in block " + number + ": " + error.message));
+  const deliver = (number, logs, seenAt = Date.now()) => {
+    lastBlock = Math.max(lastBlock, number);
+    queue = queue.then(() => onBlock(number, logs, seenAt)).catch((error) => onStatus("error in block " + number + ": " + error.message));
   };
 
   /** Fetches the blocks between the last one seen and the node's head. */
@@ -86,8 +93,10 @@ export function watchBlocks({ ws, rpc, topics, onBlock, onStatus = () => {}, set
     if (lastBlock === 0) lastBlock = head;
     if (head <= lastBlock) return;
     const from = Math.max(lastBlock + 1, head - 5 * logChunk); // after a long gap, skip to recent blocks
-    for (const [number, logs] of groupByBlock(await fetchLogs(rpc, topics, from, head, logChunk))) deliver(number, logs);
-    lastBlock = Math.max(lastBlock, head);
+    const blocks = groupByBlock(await fetchLogs(rpc, topics, from, head, logChunk));
+    for (const [number, logs] of blocks) deliver(number, logs);
+    lastBlock = wholeUntil = Math.max(lastBlock, head);
+    return blocks.length;
   };
 
   if (!ws) {
@@ -107,13 +116,27 @@ export function watchBlocks({ ws, rpc, topics, onBlock, onStatus = () => {}, set
   let socket;
   let attempt = 0;
   let silence;
+  let lastEvent = Date.now();
+  let missed = 0; // polls in a row that found events the WebSocket had not sent
+  let busy = false;
+  const whenQuiet = setInterval(async () => {
+    if (busy || Date.now() - lastEvent < quietMs) return;
+    busy = true;
+    try {
+      // On a quiet chain this finds nothing. Finding events twice running means the WebSocket lost them.
+      if ((await catchUp()) > 0 && ++missed === 2) onStatus("the WebSocket is not sending events: polling the node meanwhile");
+    } catch (error) {
+      onStatus("poll failed: " + error.message);
+    }
+    busy = false;
+  }, quietMs);
   const connect = () => {
     if (stopped) return;
-    let pending = null; // { number, logs } of the block still arriving
+    let pending = null; // { number, logs, seenAt }: the burst still arriving
     let timer;
     const flush = () => {
       clearTimeout(timer);
-      if (pending) deliver(pending.number, pending.logs);
+      if (pending) deliver(pending.number, pending.logs, pending.seenAt);
       pending = null;
     };
     socket = new WebSocket(ws);
@@ -140,10 +163,14 @@ export function watchBlocks({ ws, rpc, topics, onBlock, onStatus = () => {}, set
       }
       const log = message.params?.result;
       if (!log?.topics) return;
+      if (log.removed) return; // undone by a reorganisation: the events that replace it follow
       const number = Number(log.blockNumber);
+      lastEvent = Date.now();
+      if (missed >= 2) onStatus("the WebSocket is sending events again");
+      missed = 0;
       if (pending && number !== pending.number) flush();
-      if (number <= lastBlock && !log.removed) return;
-      pending ??= { number, logs: [] };
+      if (number < lastBlock || number <= wholeUntil) return; // already handed over
+      pending ??= { number, logs: [], seenAt: Date.now() };
       pending.logs.push(log);
       clearTimeout(timer);
       timer = setTimeout(flush, settleMs);
@@ -162,6 +189,7 @@ export function watchBlocks({ ws, rpc, topics, onBlock, onStatus = () => {}, set
   return () => {
     stopped = true;
     clearTimeout(silence);
+    clearInterval(whenQuiet);
     socket?.close();
   };
 }

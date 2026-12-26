@@ -4,6 +4,12 @@
 // `bases` are the tokens a cycle may start and end in, so profit is always
 // taken in one of them. `stable` ones count as one dollar; the others are
 // priced from the pools themselves.
+//
+// `settleMs` is how long to wait for more events of a block before acting on
+// those that arrived: the longest pause seen between events of the same block
+// in 99 blocks out of 100, measured on the public WebSocket nodes. Acting on
+// half a block means judging a market that does not exist yet. A block that
+// still arrives in two parts is handled in two parts.
 
 const token = (symbol, decimals, stable = false) => ({ symbol, decimals, stable });
 
@@ -14,6 +20,7 @@ export const CHAINS = {
     ws: "wss://ethereum-rpc.publicnode.com",
     logChunk: 20,
     blockSeconds: 12,
+    settleMs: 30,
     native: "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2",
     bases: {
       "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2": token("WETH", 18),
@@ -28,6 +35,7 @@ export const CHAINS = {
     ws: "wss://bsc-rpc.publicnode.com",
     logChunk: 20,
     blockSeconds: 0.45,
+    settleMs: 35,
     native: "0xbb4cdb9cbd36b01bd1cbaebf2de08d9173bc095c",
     bases: {
       "0xbb4cdb9cbd36b01bd1cbaebf2de08d9173bc095c": token("WBNB", 18),
@@ -37,10 +45,11 @@ export const CHAINS = {
   },
   base: {
     id: 8453,
-    http: "https://base.gateway.tenderly.co",
-    ws: "wss://base-rpc.publicnode.com",
+    http: "https://base.drpc.org",
+    ws: "wss://base.drpc.org",
     logChunk: 100,
     blockSeconds: 0.2,
+    settleMs: 20,
     native: "0x4200000000000000000000000000000000000006",
     bases: {
       "0x4200000000000000000000000000000000000006": token("WETH", 18),
@@ -53,6 +62,7 @@ export const CHAINS = {
     ws: "wss://arbitrum-one-rpc.publicnode.com",
     logChunk: 200,
     blockSeconds: 0.25,
+    settleMs: 10,
     native: "0x82af49447d8a07e3bd95bd0d56f35241523fbab1",
     bases: {
       "0x82af49447d8a07e3bd95bd0d56f35241523fbab1": token("WETH", 18),
@@ -67,6 +77,7 @@ export const CHAINS = {
     ws: "wss://optimism-rpc.publicnode.com",
     logChunk: 100,
     blockSeconds: 2,
+    settleMs: 15,
     native: "0x4200000000000000000000000000000000000006",
     bases: {
       "0x4200000000000000000000000000000000000006": token("WETH", 18),
@@ -81,6 +92,7 @@ export const CHAINS = {
     ws: "wss://polygon-bor-rpc.publicnode.com",
     logChunk: 100,
     blockSeconds: 1.5,
+    settleMs: 30,
     native: "0x0d500b1d8e8ef31e21c99d1db9a6444d3adf1270",
     bases: {
       "0x0d500b1d8e8ef31e21c99d1db9a6444d3adf1270": token("WPOL", 18),
@@ -120,7 +132,7 @@ export const CHAINS = {
     http: "https://rpc.linea.build",
     ws: "wss://linea-rpc.publicnode.com",
     logChunk: 200,
-    blockSeconds: 2,
+    blockSeconds: 12,
     native: "0xe5d7c2a44ffddf6b295a15c148167daaaf5cf34f",
     bases: {
       "0xe5d7c2a44ffddf6b295a15c148167daaaf5cf34f": token("WETH", 18),
