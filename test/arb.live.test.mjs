@@ -2,6 +2,7 @@
 // against a local chain: it must follow the chain over its WebSocket, find the
 // gap a trader opens, send the trade with the operator's key and leave the
 // profit with the owner. Once directly, once through a stand-in block builder.
+import { Learner } from "../arb/learn.mjs";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -126,7 +127,10 @@ test("live: finds a gap a trader opens, sends the trade and the owner is paid", 
   const learned = JSON.parse(readFileSync(model, "utf8"));
   assert.equal(learned.results, 2);
   assert.ok(learned.ledger.every(([, usd]) => usd > 0), JSON.stringify(learned.ledger));
-  assert.equal(learned.arms.reduce((sum, [enough, short]) => sum + enough - 1 - (short - 1), 0), 2 + 2, "two wins, on top of where it started");
+  const fresh = new Learner({ prefer: 0.3 }).arms; // where it started: this chain has no block builders
+  const sum = (arms, column) => arms.reduce((total, arm) => total + arm[column], 0);
+  assert.ok(Math.abs(sum(learned.arms, 0) - sum(fresh, 0) - 2) < 1e-9, "two more times that the share offered was enough");
+  assert.equal(sum(learned.arms, 1), sum(fresh, 1), "and none that it was not");
   assert.match(runner.printed(), /2 results learned from, offering \d+% of the profit, last 24 h \+\$/);
 });
 

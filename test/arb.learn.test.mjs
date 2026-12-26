@@ -84,6 +84,18 @@ test("learns a rule it was never told, and applies it to routes it has never see
   assert.equal(strongest, "size", "and it can say what weighs most");
 });
 
+test("starts from the share it was told to prefer, whichever that is", () => {
+  for (const prefer of [0.1, 0.3, 0.5, 0.7, 0.9]) assert.equal(new Learner({ prefer }).share({ sure: true }), prefer);
+  // And it can still come down from it: where 10% always wins, it ends up offering 10%.
+  const learner = new Learner({ prefer: 0.7, random: dice(5) });
+  const t = trade(1, pool("a"), pool("b"));
+  for (let i = 0; i < 400; i++) {
+    const share = learner.share();
+    learner.learn(t, { made: true, usd: 1 - share, share });
+  }
+  assert.equal(learner.share({ sure: true }), 0.1);
+});
+
 test("finds how much of the profit is enough to offer, and offers no more", () => {
   // Here a rival offers 40%: less than that never wins, more always does.
   const random = dice(3);

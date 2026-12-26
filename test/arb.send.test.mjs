@@ -110,7 +110,7 @@ test("a winning trade is included, with part of the profit offered to the builde
     assert.ok(relay.bundles.every((b) => b.signer === identity.address && b.claimed === identity.address), "each request is signed by the identity key, not the operator's");
     const transaction = await chain.client.getTransaction({ hash: sent.hash });
     const paidUsd = usd(transaction.maxPriorityFeePerGas * sent.gasUsed);
-    assert.ok(paidUsd > trade.netUsd * 0.5 && paidUsd <= trade.netUsd * 0.7 + 1e-9, `the tip paid ($${paidUsd.toFixed(4)}) is the agreed share of $${trade.netUsd.toFixed(4)}`);
+    assert.ok(paidUsd > trade.netUsd * 0.5 && paidUsd <= trade.netUsd * 0.7 + 1e-9, `the tip paid ($${paidUsd.toFixed(4)}) is the agreed share of $${trade.netUsd.toFixed(4)} (rehearsed with ${trade.gas} gas, used ${sent.gasUsed})`);
   } finally {
     relay.stop();
   }

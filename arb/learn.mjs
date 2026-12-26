@@ -54,7 +54,13 @@ export class Learner {
     this.routes = new Map(); // route -> [made, tried]
     this.pools = new Map(); // pool -> [made, tried]
     this.arms = shares.map(() => [1, 1]); // per share: [times it was enough + 1, times it was not + 1]
-    if (prefer !== undefined) this.arms[this.#nearest(prefer)][0] += 2;
+    if (prefer !== undefined) {
+      // Start from the preferred share: it is taken to be enough, and the smaller ones are
+      // doubted until they have been tried (now and then they are) and shown to win too.
+      const start = this.#nearest(prefer);
+      this.arms[start][0] += 2;
+      for (let i = 0; i < start; i++) this.arms[i] = [0.05, 1.95];
+    }
     this.ledger = []; // [time, usd]: what each result earned (+) or cost (-)
     this.results = 0;
     this.#load();
@@ -184,7 +190,9 @@ export class Learner {
   }
 
   #gamma(shape) {
-    // Marsaglia and Tsang. Shapes here are always 1 or more.
+    // Marsaglia and Tsang, which needs a shape of 1 or more: a smaller one is drawn from
+    // the shape above it and brought down.
+    if (shape < 1) return this.#gamma(shape + 1) * (1 - this.random()) ** (1 / shape);
     const d = shape - 1 / 3;
     const c = 1 / Math.sqrt(9 * d);
     for (;;) {
