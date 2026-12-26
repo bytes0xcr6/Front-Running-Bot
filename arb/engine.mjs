@@ -57,10 +57,22 @@ export class Engine {
     return price == null ? null : (Number(amount) / 10 ** this.chain.bases[token].decimals) * price;
   }
 
-  gasUsd(cycle) {
+  /** Rough gas of a trade around this cycle: enough for a gas limit when there is no rehearsal to go by. */
+  gasGuess(cycle) {
     let gas = GAS_BASE;
     for (const { pool } of cycle) gas += hopGas(pool);
-    return this.#usdOfGas(gas);
+    return gas;
+  }
+
+  gasUsd(cycle) {
+    return this.#usdOfGas(this.gasGuess(cycle));
+  }
+
+  /** How much of a base token is worth `usd` dollars (0n while its price is unknown). */
+  fromUsd(token, usd) {
+    const price = this.prices.get(token);
+    if (price == null || !(usd > 0)) return 0n;
+    return BigInt(Math.floor((usd / price) * 10 ** this.chain.bases[token].decimals));
   }
 
   #usdOfGas(gas) {

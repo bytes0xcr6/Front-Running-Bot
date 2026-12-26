@@ -20,6 +20,23 @@ export const executeData = (cycle, amountIn, minProfit) =>
   encodeFunctionData({ abi: artifact.abi, functionName: "execute", args: [encodePath(cycle), amountIn, minProfit] });
 
 /**
+ * The same trade, decided by the contract when the transaction runs: it reads the pools
+ * as they are then, borrows the best amount up to `maxIn`, and does nothing (cheaply, without
+ * reverting) if they no longer offer `minProfit`.
+ */
+export const attemptData = (cycle, maxIn, minProfit) =>
+  encodeFunctionData({ abi: artifact.abi, functionName: "attempt", args: [encodePath(cycle), maxIn, minProfit] });
+
+/** What the contract would do with `attempt` right now: { amountIn, gain }, both in the first token. */
+export async function outlook(rpc, { executor, from, pretend }, cycle, maxIn, block = "latest") {
+  const data = encodeFunctionData({ abi: artifact.abi, functionName: "outlook", args: [encodePath(cycle), maxIn] });
+  const override = pretend ? [{ [executor]: { code: codeFor(from) } }] : [];
+  const tag = typeof block === "number" ? "0x" + block.toString(16) : block;
+  const [amountIn, gain] = decodeFunctionResult({ abi: artifact.abi, functionName: "outlook", data: await rpc("eth_call", [{ from, to: executor, data }, tag, ...override]) });
+  return { amountIn, gain };
+}
+
+/**
  * The contract's code as it would be once deployed with this owner. Lets the
  * bot rehearse trades on a node before any contract exists (dry run).
  */

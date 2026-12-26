@@ -19,6 +19,11 @@ export class Bot {
    *                it, and whether to pretend the contract is deployed (dry run)
    * @param options alsoOnNewest: a trade must also still work on the node's
    *                newest block (for live mode: do not send what is already gone)
+   *
+   * `onQuick(candidate)`, when set, is called as soon as a trade is found whose
+   * pools have all been through an exact rehearsal before, without waiting for
+   * this one's: the contract's `attempt` checks the pools again when it runs, so
+   * such a trade can be sent at once.
    */
   constructor(rpc, chain, account, { minNetUsd = 0.01, maxRehearsals = 4, multicall, alsoOnNewest = false } = {}) {
     this.rpc = rpc;
@@ -53,6 +58,14 @@ export class Bot {
     this.#followFees(changed);
     // Rehearse right away, and meanwhile make sure of the fees the trades were worked out
     // with. Almost always they are right; when one is not, work out the trades again.
+    if (this.onQuick) {
+      for (const candidate of candidates.slice(0, this.maxRehearsals)) {
+        if (!candidate.cycle.every(({ pool }) => pool.proven)) continue;
+        candidate.quick = true;
+        this.stats.quick = (this.stats.quick ?? 0) + 1;
+        this.onQuick(candidate);
+      }
+    }
     const rehearseAll = () => Promise.all(candidates.slice(0, this.maxRehearsals).map((c) => this.#rehearse(c)));
     let [results, feesChanged] = await Promise.all([rehearseAll(), this.#makeSureOfFees(candidates)]);
     if (feesChanged) {
@@ -192,7 +205,13 @@ export class Bot {
       this.onReject?.(candidate, result.error, result);
       return null;
     }
-    for (const { pool } of candidate.cycle) pool.strikes = 0;
+    // The node got to the very figure the bot had worked out: these pools hold no surprises
+    // (a token that taxes transfers, a fee the bot has wrong).
+    const exact = result.profit === candidate.profit;
+    for (const { pool } of candidate.cycle) {
+      pool.strikes = 0;
+      if (exact) pool.proven = true;
+    }
     const profitUsd = this.engine.usd(candidate.base, result.profit);
     const gasUsd = result.gas
       ? (Number(result.gas * this.engine.gasPrice) * this.engine.nativeUsd) / 1e18
@@ -209,11 +228,17 @@ export class Bot {
   /** A failed rehearsal counts against every pool in the cycle; three in a row bench a pool for a while. */
   #strike(candidate) {
     for (const { pool } of candidate.cycle) {
+      pool.proven = false;
       if (++pool.strikes >= STRIKES_TO_BAN) {
         pool.banned = true;
         this.benched.push({ pool, until: Date.now() + BAN_MS });
       }
     }
+  }
+
+  /** A trade through these pools failed on the chain itself: they are no longer taken on trust. */
+  distrust(cycle) {
+    for (const { pool } of cycle) pool.proven = false;
   }
 
   #unbench() {

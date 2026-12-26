@@ -6,7 +6,8 @@
 //                                    operator) and EXECUTOR (the deployed contract)
 //
 // Settings (environment): RPC_HTTP, RPC_WS, MIN_NET_USD (default 0.02),
-// BACKFILL_SECONDS (default 300), TIP_SHARE (default 0.3), ARB_LOG (file for
+// BACKFILL_SECONDS (default 300), TIP_SHARE (default 0.3), QUICK=0 (live: always
+// wait for the rehearsal before sending), ARB_LOG (file for
 // one JSON line per opportunity), ARB_CAPTURE (file to record what the bot
 // sees, for npm run bench), SETTLE_MS (see chains.mjs).
 import { appendFileSync } from "node:fs";
@@ -57,6 +58,12 @@ if (live) {
 }
 
 const bot = new Bot(rpc, chain, account, { minNetUsd, alsoOnNewest: live });
+// Trades through pools that have been rehearsed exactly before do not wait for another
+// rehearsal: live, they are sent at once (the contract checks the pools again when it runs).
+bot.onQuick = (candidate) => {
+  candidate.quickMs = Date.now() - arrived;
+  if (live && !busy && env.QUICK !== "0") send(candidate, bot.block);
+};
 // Why a trade the bot liked was turned down by the node. Trades are rehearsed
 // on the block the bot was looking at, so a refusal means the bot had the pools
 // wrong (a token that taxes transfers, a fee it did not know...). With a node
@@ -123,9 +130,11 @@ let blocksSeen = 0;
 // Opportunities being followed: how long does each one stay available?
 const open = new Map();
 let busy = false; // live: one transaction at a time
+let arrived = Date.now(); // when the events being worked on arrived
 
 async function onBlock(number, logs, arrivedAt) {
   const seenAt = Date.now();
+  arrived = arrivedAt;
   if (number > newest) {
     newest = number;
     blocksSeen++;
@@ -146,27 +155,41 @@ async function onBlock(number, logs, arrivedAt) {
       decideMs: Date.now() - seenAt, // working it out and rehearsing it
       reactMs: Date.now() - arrivedAt, // since the first of the events arrived
     };
+    // Its pools were known to be sound: live, it left this long after the events, without waiting for the rehearsal.
+    if (trade.quick) entry.quickMs = trade.quickMs;
     if (!open.has(trade.key)) {
       say(`#${number} +$${entry.netUsd} in ${entry.base} (gas $${entry.gasUsd}) ${route}, ${entry.reactMs} ms after the events arrived`);
       open.set(trade.key, { ...entry, trade, firstSeen: seenAt, lastOk: seenAt });
       record({ event: "found", ...entry });
     }
-    if (live && !busy) await send(trade, number);
+    if (live && !busy && !(trade.quick && env.QUICK !== "0")) await send(trade, number);
   }
 }
 
 async function send(trade, number) {
   busy = true;
   try {
+    const { engine } = bot;
+    // The contract trades only if the gap still covers the gas of trading; otherwise it stops at the look.
+    const gasGuess = engine.gasGuess(trade.cycle);
+    const restUsd = (Number(trade.gas ?? BigInt(gasGuess)) * Number(engine.gasPrice) * engine.nativeUsd) / 1e18;
     const sent = await sendTrade({ wallet, rpc, executor: account.executor }, trade, {
-      gasPrice: bot.engine.gasPrice,
-      nativeUsd: bot.engine.nativeUsd,
+      gasPrice: engine.gasPrice,
+      nativeUsd: engine.nativeUsd,
       tipShare,
-      waitMs: Math.max(200, chain.blockSeconds * 500),
+      minProfit: engine.fromUsd(trade.base, restUsd),
+      gasGuess,
+      waitMs: Math.max(100, chain.blockSeconds * 500),
     });
-    const outcome = sent.ok === undefined ? "not seen in a block yet" : sent.ok ? `SUCCEEDED in block ${sent.block}` : `reverted in block ${sent.block} (someone was faster)`;
-    say(`#${number} sent ${sent.hash}: ${outcome}`);
-    record({ event: "sent", hash: sent.hash, ok: sent.ok, block: sent.block, expectedNetUsd: +trade.netUsd.toFixed(4) });
+    const outcome =
+      sent.ok === undefined ? "not seen in a block yet"
+      : sent.ok ? `SUCCEEDED in block ${sent.block}`
+      : sent.late ? `in block ${sent.block}, the gap was already gone (${sent.gasUsed} gas)`
+      : `reverted in block ${sent.block}`;
+    say(`#${number} sent ${sent.hash}${trade.gas ? "" : " without rehearsal"}: ${outcome}`);
+    record({ event: "sent", hash: sent.hash, ok: sent.ok, late: sent.late, quick: !trade.gas, block: sent.block, gasUsed: sent.gasUsed?.toString(), expectedNetUsd: +trade.netUsd.toFixed(4) });
+    // A trade that reverts although the contract had just looked: its pools are not what they seemed.
+    if (sent.ok === false && !sent.late) bot.distrust(trade.cycle);
   } catch (error) {
     say("send failed:", error.shortMessage ?? error.message);
   } finally {

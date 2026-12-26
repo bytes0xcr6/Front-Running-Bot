@@ -12,7 +12,8 @@
     "check:chains": "node scripts/check-chains.mjs",
     "test": "node --test",
     "test:fork": "FORK=all node --test test/arb.fork.test.mjs",
-    "bench": "node scripts/bench.mjs"
+    "bench": "node scripts/bench.mjs",
+    "study": "node --env-file-if-exists=.env scripts/study.mjs"
   },
   "engines": {
     "node": ">=22.9"

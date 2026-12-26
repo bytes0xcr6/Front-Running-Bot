@@ -6,7 +6,7 @@ import { after, before, describe, test } from "node:test";
 import { encodeFunctionData, parseAbi } from "viem";
 import { Bot } from "../arb/bot.mjs";
 import { ALL_TOPICS } from "../arb/events.mjs";
-import { artifact, executeData, rehearse } from "../arb/executor.mjs";
+import { artifact, attemptData, executeData, outlook, rehearse } from "../arb/executor.mjs";
 import { sendTrade } from "../arb/send.mjs";
 import { deploy } from "../scripts/deploy.mjs";
 import { ABI, KEYS, logsByBlock, market, startChain, units } from "./helpers/chain.mjs";
@@ -245,7 +245,79 @@ describe("finds and executes arbitrage", () => {
     // The same trade again: the gap is closed, as if a rival had been faster.
     const again = await sendTrade(operator, trade, how);
     assert.equal(again.ok, false);
-    assert.equal((await balance(W, owner)) - had, trade.profit, "nothing more is gained and nothing is lost but gas");
+    assert.equal(again.late, true, "the contract looked, found nothing and stopped");
+    assert.ok(again.gasUsed * 3n < sent.gasUsed, "for a fraction of the gas");
+    assert.equal((await balance(W, owner)) - had, trade.profit, "nothing more is gained and nothing is lost but that gas");
+  });
+
+  test("sends a trade through pools it already knows without waiting for the rehearsal", async () => {
+    const start = await blockNumber();
+    const X = await m.token("X");
+    const cheap = await m.v2Pair(W, X, units(100), units(100_000), 0);
+    const dear = await m.v2Pair(W, X, units(100), units(105_000), 1);
+    await m.v2Swap(cheap, W, units(0.01));
+    await m.v2Swap(dear, W, units(0.01));
+    const settings = { native: W, nativeUsdHint: 2000, bases: { [W]: { symbol: "WETH", decimals: 18, stable: false } } };
+    const bot = new Bot(chain.rpc, settings, { executor, from: chain.addresses[OPERATOR], pretend: false }, { multicall: m.multicall });
+    bot.engine.gasPrice = 1_000_000_000n;
+    const quick = [];
+    bot.onQuick = (candidate) => quick.push(candidate);
+    const feed = async (from) => {
+      let confirmed = [];
+      for (const logs of await logsByBlock(chain, ALL_TOPICS, from)) confirmed = await bot.onLogs(logs);
+      return confirmed;
+    };
+
+    // First time through these pairs: nothing is taken on trust, the node rehearses it.
+    const [first] = await feed(start);
+    assert.equal(quick.length, 0);
+    assert.equal(first.profit, first.predicted);
+    const mark = await blockNumber();
+    await execute(first);
+
+    // A trader opens the gap again. The pairs are known to be sound now.
+    await m.v2Swap(dear, W, units(3));
+    const owner = chain.addresses[OWNER];
+    const had = await balance(W, owner);
+    let sending;
+    bot.onQuick = (candidate) => {
+      quick.push(candidate);
+      // Sent the moment it is found: no rehearsal has come back yet, so there is no measured gas.
+      assert.equal(candidate.gas, undefined);
+      const how = { gasPrice: bot.engine.gasPrice, nativeUsd: bot.engine.nativeUsd, gasGuess: bot.engine.gasGuess(candidate.cycle), waitMs: 20 };
+      sending = sendTrade({ wallet: chain.wallets[OPERATOR], rpc: chain.rpc, executor }, candidate, how);
+    };
+    await feed(mark + 1);
+    assert.equal(quick.length, 1);
+    assert.equal(bot.stats.quick, 1);
+    const sent = await sending;
+    assert.equal(sent.ok, true);
+    assert.equal((await balance(W, owner)) - had, quick[0].profit, "and it leaves exactly what the bot worked out");
+
+    // A trade that then fails on the chain takes the trust away.
+    bot.distrust(quick[0].cycle);
+    assert.ok(quick[0].cycle.every(({ pool }) => !pool.proven));
+  });
+
+  test("never takes on trust a token that charges a transfer fee", async () => {
+    const start = await blockNumber();
+    const taxed = await m.token("TAX", 300);
+    const cheap = await m.v2Pair(W, taxed, units(100), units(100_000), 0);
+    const dear = await m.v2Pair(W, taxed, units(100), units(104_000), 1);
+    await m.v2Swap(cheap, W, units(0.01));
+    await m.v2Swap(dear, W, units(0.01));
+    const settings = { native: W, nativeUsdHint: 2000, bases: { [W]: { symbol: "WETH", decimals: 18, stable: false } } };
+    const bot = new Bot(chain.rpc, settings, { executor, from: chain.addresses[OPERATOR], pretend: false }, { multicall: m.multicall });
+    bot.engine.gasPrice = 1_000_000_000n;
+    let quick = 0;
+    bot.onQuick = () => quick++;
+    for (let round = 0; round < 2; round++) {
+      const mark = round === 0 ? start : await blockNumber();
+      if (round === 1) await m.v2Swap(dear, W, units(0.01));
+      for (const logs of await logsByBlock(chain, ALL_TOPICS, mark)) await bot.onLogs(logs);
+    }
+    assert.ok(bot.stats.failed >= 1, "the node refuses it every time");
+    assert.equal(quick, 0);
   });
 
   test("between two V3 pools with different fees", async () => {
@@ -308,6 +380,170 @@ describe("finds and executes arbitrage", () => {
     assert.equal(confirmed.length, 0, "the rehearsal on the node rejects it");
     assert.equal(bot.stats.failed, 1);
     assert.equal(await balance(W, owner), had);
+  });
+});
+
+describe("decides on the spot, inside the transaction", () => {
+  const MAX = 2n ** 200n;
+  const asOperator = () => ({ executor, from: chain.addresses[OPERATOR], pretend: false });
+  const attempt = async (cycle, maxIn, minProfit = 0n, token = W) => {
+    const owner = chain.addresses[OWNER];
+    const had = await balance(token, owner);
+    const receipt = await chain.send(OPERATOR, { to: executor, data: attemptData(cycle, maxIn, minProfit) });
+    return { gained: (await balance(token, owner)) - had, gasUsed: receipt.gasUsed };
+  };
+  const gap = async (percent, factories = [0, 1]) => {
+    const X = await m.token("X");
+    const cheap = await m.v2Pair(W, X, units(100), units(100_000), factories[0]);
+    const dear = await m.v2Pair(W, X, units(100), units(100_000 + percent * 1000), factories[1]);
+    await m.v2Swap(cheap, W, units(0.01));
+    await m.v2Swap(dear, W, units(0.01));
+    return { X, cheap, dear };
+  };
+
+  test("sizes a trade between two V2 pairs as well as the bot does", async () => {
+    const start = await blockNumber();
+    await gap(5);
+    const { confirmed } = await scan(start);
+    const [trade] = confirmed;
+
+    const seen = await outlook(chain.rpc, asOperator(), trade.cycle, MAX);
+    const off = seen.amountIn > trade.amountIn ? seen.amountIn - trade.amountIn : trade.amountIn - seen.amountIn;
+    assert.ok(off * 1_000_000n < trade.amountIn, "the contract's amount is the bot's best amount, to a millionth");
+    const { gained } = await attempt(trade.cycle, MAX);
+    assert.ok(gained >= trade.profit - 10n, "and it leaves the same profit");
+    assert.ok(gained >= seen.gain - 10n && gained <= seen.gain + 10n, "which is what it said it would");
+    assert.equal(await balance(W, executor), 0n, "the contract keeps nothing");
+  });
+
+  test("never borrows more than the bot allows", async () => {
+    const start = await blockNumber();
+    await gap(5);
+    const { confirmed } = await scan(start);
+    const [trade] = confirmed;
+    const tenth = trade.amountIn / 10n;
+
+    const seen = await outlook(chain.rpc, asOperator(), trade.cycle, tenth);
+    assert.equal(seen.amountIn, tenth);
+    const exact = await rehearse(chain.rpc, asOperator(), trade.cycle, tenth, { withGas: false });
+    assert.equal(seen.gain, exact.profit, "for V2 pairs its forecast is the exact result");
+    const { gained } = await attempt(trade.cycle, tenth);
+    assert.equal(gained, exact.profit);
+  });
+
+  test("a gap somebody else already took costs a fraction of a failed trade", async () => {
+    const start = await blockNumber();
+    await gap(5);
+    const { confirmed } = await scan(start);
+    const [trade] = confirmed;
+    const first = await execute(trade); // the rival
+
+    const late = await attempt(trade.cycle, trade.amountIn);
+    assert.equal(late.gained, 0n, "nothing to take");
+    assert.ok(late.gasUsed < 45_000n, `looking costs ${late.gasUsed} gas`);
+    // The plain call has to try the whole trade to find out.
+    const failed = await chain.client.estimateGas({ account: chain.addresses[OPERATOR], to: executor, data: executeData(trade.cycle, trade.amountIn, 0n) }).catch(() => null);
+    assert.equal(failed, null, "the plain call reverts");
+    assert.ok(late.gasUsed * 2n < first.receipt.gasUsed, "less than half of what the trade itself costs");
+  });
+
+  test("when the gap has shrunk, takes what is left instead of reverting", async () => {
+    const start = await blockNumber();
+    const { dear } = await gap(5);
+    const { confirmed } = await scan(start);
+    const [trade] = confirmed;
+    // Somebody buys X where the bot meant to buy it: about half of the gap is gone.
+    await m.v2Swap(dear, W, units(1.2));
+
+    const old = await rehearse(chain.rpc, asOperator(), trade.cycle, trade.amountIn, { withGas: false });
+    const seen = await outlook(chain.rpc, asOperator(), trade.cycle, trade.amountIn);
+    assert.ok(seen.amountIn < trade.amountIn, "a smaller gap wants a smaller trade");
+    assert.ok(seen.gain > 0n && seen.gain < trade.profit);
+    assert.ok(old.error === "Unprofitable" || old.profit < seen.gain, "the amount worked out before is no longer the best");
+    const { gained } = await attempt(trade.cycle, trade.amountIn);
+    assert.equal(gained, seen.gain);
+  });
+
+  test("does not trade for less than the minimum it is given", async () => {
+    const start = await blockNumber();
+    await gap(5);
+    const { confirmed } = await scan(start);
+    const [trade] = confirmed;
+
+    const tooPicky = await attempt(trade.cycle, MAX, trade.profit * 2n);
+    assert.equal(tooPicky.gained, 0n);
+    assert.ok(tooPicky.gasUsed < 45_000n);
+    const { gained } = await attempt(trade.cycle, MAX, trade.profit - 10n);
+    assert.ok(gained >= trade.profit - 10n);
+  });
+
+  test("reads V3 pools at their current price and fee", async () => {
+    const start = await blockNumber();
+    const X = await m.token("X");
+    const pair = await m.v2Pair(W, X, units(100), units(100_000), 0);
+    await m.v2Swap(pair, W, units(0.01));
+    const pool = await m.v3Pool(W, X, units(1), units(1050));
+    await m.v3Swap(pool, W, units(0.001));
+    const { confirmed } = await scan(start);
+    const [trade] = confirmed;
+
+    // The bot knows the pool's ticks; its amount is the cap, the contract checks the gap is still there.
+    const seen = await outlook(chain.rpc, asOperator(), trade.cycle, trade.amountIn);
+    const off = seen.amountIn > trade.amountIn ? seen.amountIn - trade.amountIn : trade.amountIn - seen.amountIn;
+    assert.ok(off * 1_000_000n < trade.amountIn, "inside one tick range, the contract's amount is the bot's");
+    const error = seen.gain > trade.profit ? seen.gain - trade.profit : trade.profit - seen.gain;
+    assert.ok(error * 1_000_000n < trade.profit, "and so is its forecast");
+    const { gained } = await attempt(trade.cycle, trade.amountIn);
+    assert.ok(gained >= trade.profit, "the trade leaves at least what the bot worked out");
+    assert.ok(gained - trade.profit < 1000n);
+
+    const again = await attempt(trade.cycle, trade.amountIn);
+    assert.equal(again.gained, 0n);
+    assert.ok(again.gasUsed < 60_000n, `looking at a V3 pool and a pair costs ${again.gasUsed} gas`);
+  });
+
+  test("goes around a triangle", async () => {
+    const start = await blockNumber();
+    const [X, Y] = [await m.token("X"), await m.token("Y")];
+    const wx = await m.v2Pair(W, X, units(100), units(100_000), 0);
+    const xy = await m.v2Pair(X, Y, units(100_000), units(100_000), 0);
+    const yw = await m.v2Pair(Y, W, units(104_000), units(100), 0);
+    for (const [pair, token] of [[wx, W], [xy, X], [yw, W]]) await m.v2Swap(pair, token, units(0.01));
+    const { confirmed } = await scan(start);
+    const [trade] = confirmed;
+    assert.equal(trade.cycle.length, 3);
+
+    const seen = await outlook(chain.rpc, asOperator(), trade.cycle, MAX);
+    const { gained } = await attempt(trade.cycle, MAX);
+    assert.ok(gained >= trade.profit - 1000n, "at least what the bot's own amount would have left");
+    assert.ok(gained >= seen.gain - 1000n && gained <= seen.gain + 1000n);
+  });
+
+  test("still never loses on a token that charges a transfer fee", async () => {
+    const taxed = await m.token("TAX", 300);
+    const cheap = await m.v2Pair(W, taxed, units(100), units(100_000), 0);
+    const dear = await m.v2Pair(W, taxed, units(100), units(104_000), 1);
+    const hop = async (pair, sellW) => {
+      const token0 = (await chain.read(pair, ABI.pair, "token0")).toLowerCase();
+      return { pool: { address: pair, token0, token1: token0 === W ? taxed : W, v3: false, fee: 3000n }, zeroForOne: (token0 === W) === sellW };
+    };
+    const cycle = [await hop(dear, true), await hop(cheap, false)];
+    const owner = chain.addresses[OWNER];
+    const had = await balance(W, owner);
+
+    const seen = await outlook(chain.rpc, asOperator(), cycle, MAX);
+    assert.ok(seen.gain > 0n, "the pools' numbers show a gap");
+    await assert.rejects(chain.send(OPERATOR, { to: executor, data: attemptData(cycle, MAX, 0n) }), "but the trade does not pay, so it reverts");
+    assert.equal(await balance(W, owner), had);
+  });
+
+  test("only the operator or the owner can use it", async () => {
+    const start = await blockNumber();
+    await gap(5);
+    const { confirmed } = await scan(start);
+    await assert.rejects(chain.send(STRANGER, { to: executor, data: attemptData(confirmed[0].cycle, MAX, 0n) }));
+    const { gained } = await attempt(confirmed[0].cycle, MAX);
+    assert.ok(gained > 0n);
   });
 });
 

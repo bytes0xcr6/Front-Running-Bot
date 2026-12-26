@@ -10,6 +10,11 @@ pragma solidity 0.8.28;
 /// gain of at least `minProfit` (and more than zero), everything reverts and
 /// only gas is spent.
 ///
+/// `attempt` is the same trade for when the market may have moved since the
+/// bot looked: the contract first reads the pools as they are right now, and
+/// if the gap is gone it stops there, having spent little. If the gap is still
+/// there it sizes the trade for the pools as they are, not as they were.
+///
 /// The gain goes to `owner` at the end of every call, so in normal use the
 /// contract holds nothing between transactions. Each hop trades only what the
 /// previous hop delivered, never tokens that were already sitting here, so the
@@ -83,7 +88,38 @@ contract ArbExecutor {
     function execute(bytes calldata path, uint256 amountIn, uint256 minProfit) external returns (uint256 profit) {
         if (msg.sender != operator && msg.sender != owner) revert NotOperator();
         if (path.length < 2 * HOP || path.length % HOP != 0 || amountIn == 0) revert BadPath();
+        return _trade(path, amountIn, minProfit);
+    }
 
+    /// The same trade, decided here and now. Reads every pool of the path, works out
+    /// the best amount for the prices they have at this moment and what it should
+    /// leave, and only then trades.
+    ///
+    /// Returns 0 without trading, and without reverting, when the pools no longer
+    /// offer `minProfit`: somebody was faster, and all it cost was looking.
+    ///
+    /// @param maxIn never borrow more than this. The contract's own figure treats each
+    ///        pool as one curve; the bot knows where a V3 pool's liquidity changes and
+    ///        passes the most that is worth trading across those changes.
+    /// @param minProfit do not trade for less than this (what the gas will cost, say).
+    function attempt(bytes calldata path, uint256 maxIn, uint256 minProfit) external returns (uint256 profit) {
+        if (msg.sender != operator && msg.sender != owner) revert NotOperator();
+        if (path.length < 2 * HOP || path.length % HOP != 0 || maxIn == 0) revert BadPath();
+        (uint256 amountIn, uint256 gain) = _outlook(path, maxIn);
+        if (amountIn == 0 || gain == 0 || gain < minProfit) return 0;
+        return _trade(path, amountIn, minProfit);
+    }
+
+    /// What `attempt` would do right now with this `maxIn`: the amount it would borrow
+    /// and the gain it expects, both in the first token; zeros if the pools offer
+    /// nothing. Each pool counts as a single curve at its current price, which is exact
+    /// for V2 style pairs and for V3 style pools while the trade stays between two ticks.
+    function outlook(bytes calldata path, uint256 maxIn) external view returns (uint256 amountIn, uint256 gain) {
+        if (path.length < 2 * HOP || path.length % HOP != 0) revert BadPath();
+        return _outlook(path, maxIn);
+    }
+
+    function _trade(bytes memory path, uint256 amountIn, uint256 minProfit) private returns (uint256 profit) {
         Hop memory first = _hop(path, 0);
         uint256 balanceBefore = _balance(first.tokenIn);
         _pathHash = keccak256(path);
@@ -213,6 +249,148 @@ contract ArbExecutor {
         if (!ok || ret.length < 64) revert BadPath();
         (uint256 reserve0, uint256 reserve1) = abi.decode(ret, (uint256, uint256));
         (reserveIn, reserveOut) = hop.zeroForOne ? (reserve0, reserve1) : (reserve1, reserve0);
+    }
+
+    /// The whole path seen as one pool: put `x` in, get `x * out / (in + x)` back.
+    /// The best `x` is sqrt(in * out) - in; more than `maxIn` is never used.
+    function _outlook(bytes memory path, uint256 maxIn) private view returns (uint256 amountIn, uint256 gain) {
+        uint256 hops = path.length / HOP;
+        uint256 pathIn;
+        uint256 pathOut;
+        for (uint256 i = 0; i < hops; i++) {
+            Hop memory hop = _hop(path, i);
+            uint256 reserveIn;
+            uint256 reserveOut;
+            uint256 fee = hop.fee;
+            if (hop.v3) {
+                (reserveIn, reserveOut, fee) = _v3Curve(hop);
+            } else {
+                (reserveIn, reserveOut) = _reserves(hop);
+            }
+            if (reserveIn == 0 || reserveOut == 0 || fee >= FEE_UNITS) return (0, 0);
+            // The fee makes the pool look deeper on the way in.
+            reserveIn = _mulDiv(reserveIn, FEE_UNITS, FEE_UNITS - fee);
+            if (i == 0) {
+                (pathIn, pathOut) = (reserveIn, reserveOut);
+            } else {
+                uint256 both = reserveIn + pathOut;
+                pathIn = _mulDiv(reserveIn, pathIn, both);
+                pathOut = _mulDiv(pathOut, reserveOut, both);
+            }
+        }
+        if (pathOut <= pathIn) return (0, 0);
+        uint256 root =
+            pathIn >> 128 == 0 && pathOut >> 128 == 0 ? _sqrt(pathIn * pathOut) : _sqrt(pathIn) * _sqrt(pathOut);
+        if (root <= pathIn) return (0, 0);
+        amountIn = root - pathIn;
+        if (amountIn > maxIn) amountIn = maxIn;
+        uint256 back = _mulDiv(amountIn, pathOut, pathIn + amountIn);
+        gain = back > amountIn ? back - amountIn : 0;
+    }
+
+    /// A V3 style pool at its current price, as the reserves of the constant product
+    /// pair it behaves like until the next tick, and the fee it charges right now
+    /// (some pools change it from block to block).
+    function _v3Curve(Hop memory hop) private view returns (uint256 reserveIn, uint256 reserveOut, uint256 fee) {
+        uint256 sqrtPrice = _word(hop.pool, 0x3850c7bd) & type(uint160).max; // slot0()
+        uint256 liquidity = _word(hop.pool, 0x1a686502) & type(uint128).max; // liquidity()
+        fee = _word(hop.pool, 0xddca3f43) & type(uint24).max; // fee()
+        if (sqrtPrice == 0) return (0, 0, fee);
+        uint256 reserve0 = (liquidity << 96) / sqrtPrice;
+        uint256 reserve1 = _mulDiv(liquidity, sqrtPrice, 1 << 96);
+        (reserveIn, reserveOut) = hop.zeroForOne ? (reserve0, reserve1) : (reserve1, reserve0);
+    }
+
+    /// First word of what a view function without arguments returns.
+    function _word(address target, bytes4 selector) private view returns (uint256 word) {
+        (bool ok, bytes memory ret) = target.staticcall(abi.encodeWithSelector(selector));
+        if (!ok || ret.length < 32) revert BadPath();
+        assembly {
+            word := mload(add(ret, 32))
+        }
+    }
+
+    /// floor(a * b / d) without overflowing on the way (512-bit product), as in
+    /// Uniswap's FullMath. Reverts if the result does not fit or d is zero.
+    function _mulDiv(uint256 a, uint256 b, uint256 d) private pure returns (uint256 result) {
+        unchecked {
+            uint256 low;
+            uint256 high;
+            assembly {
+                let mm := mulmod(a, b, not(0))
+                low := mul(a, b)
+                high := sub(sub(mm, low), lt(mm, low))
+            }
+            if (high == 0) {
+                if (d == 0) revert BadPath();
+                return low / d;
+            }
+            if (d <= high) revert BadPath();
+            uint256 remainder;
+            assembly {
+                remainder := mulmod(a, b, d)
+                high := sub(high, gt(remainder, low))
+                low := sub(low, remainder)
+            }
+            uint256 twos = d & (0 - d);
+            assembly {
+                d := div(d, twos)
+                low := div(low, twos)
+                twos := add(div(sub(0, twos), twos), 1)
+            }
+            low |= high * twos;
+            uint256 inverse = (3 * d) ^ 2;
+            inverse *= 2 - d * inverse;
+            inverse *= 2 - d * inverse;
+            inverse *= 2 - d * inverse;
+            inverse *= 2 - d * inverse;
+            inverse *= 2 - d * inverse;
+            inverse *= 2 - d * inverse;
+            result = low * inverse;
+        }
+    }
+
+    /// floor(sqrt(x)), by Newton's method from a power of two above the root.
+    function _sqrt(uint256 x) private pure returns (uint256 root) {
+        if (x == 0) return 0;
+        unchecked {
+            uint256 guess = 1;
+            uint256 rest = x;
+            if (rest >> 128 > 0) {
+                rest >>= 128;
+                guess <<= 64;
+            }
+            if (rest >> 64 > 0) {
+                rest >>= 64;
+                guess <<= 32;
+            }
+            if (rest >> 32 > 0) {
+                rest >>= 32;
+                guess <<= 16;
+            }
+            if (rest >> 16 > 0) {
+                rest >>= 16;
+                guess <<= 8;
+            }
+            if (rest >> 8 > 0) {
+                rest >>= 8;
+                guess <<= 4;
+            }
+            if (rest >> 4 > 0) {
+                rest >>= 4;
+                guess <<= 2;
+            }
+            if (rest >> 2 > 0) guess <<= 1;
+            guess = (guess + x / guess) >> 1;
+            guess = (guess + x / guess) >> 1;
+            guess = (guess + x / guess) >> 1;
+            guess = (guess + x / guess) >> 1;
+            guess = (guess + x / guess) >> 1;
+            guess = (guess + x / guess) >> 1;
+            guess = (guess + x / guess) >> 1;
+            uint256 other = x / guess;
+            root = guess < other ? guess : other;
+        }
     }
 
     function _hop(bytes memory path, uint256 i) private pure returns (Hop memory hop) {
