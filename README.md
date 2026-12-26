@@ -17,6 +17,7 @@ Measure before you believe anything, including this file. `npm run study` replay
 - **What is left once the block is out is small and paid for dearly**: about $90 a day on Base and $160 a day on BSC *for all bots together*, and the winners gave up 80% of their gain in fees.
 - **The bot's own best finds were on Ethereum**: three trades worth $8.69 in those 25 minutes, the biggest of them ($8.54) still there a whole block later. Those are won by offering block builders a share of the profit in a private bundle, which the bot now does.
 - With free public nodes and public sending it is **not** profitable. What it takes to give it a chance is below; whether it then pays is something only a live trial with small amounts can tell.
+- **Measured again with Uniswap V4**, eleven chains for 54 minutes the same afternoon: the bot found 66 trades that the node confirmed, 17 of them through a V4 pool, and exactly one was still there a block later. Of 232 gaps seen over the whole day, 4 lasted a block (1.7%). See [With Uniswap V4](#with-uniswap-v4) and [What to expect](#what-to-expect).
 
 ### What you need for it to pay
 
@@ -102,7 +103,7 @@ Gas, measured on a local chain with the real Uniswap contracts:
 | V4 + V4 | 174,166 | 189,328 | 113,608 | 50,683 |
 | V4 (ETH itself) + V2 | 186,841 | 198,158 | 185,907 | 46,996 |
 
-On copies of Ethereum, Base, BSC and Unichain, with real pools, a trade costs 178,000 to 346,000 gas when it goes through V4 and 272,000 to 691,000 when it does not, and a late `attempt` 44,919 to 55,000.
+On copies of Ethereum, Base and Unichain, with real pools and a trade large enough to undo a 1.5% move, a trade costs 200,000 to 392,000 gas through V4 and 189,000 to 363,000 through V2 and V3 (516,000 to 674,000 on BSC), and a late `attempt` 45,000 to 54,000.
 
 The tests attack it with hostile pools (that keep the input, ask to be paid twice or too much, call back in, swap the path for their own, or take only part of their input), with a contract that pretends to be the PoolManager, and with a stolen operator key (`test/arb.e2e.test.mjs`, `test/arb.v4.test.mjs`). It has **not** been audited by a third party.
 
@@ -184,7 +185,7 @@ npm test
 | `test/arb.study.test.mjs` | The census tells arbitrage from ordinary trades and the same block from the next. |
 | `test/arb.unit.test.mjs` | The pool math, fee learning, sizing and the engine's choices; V4 pool ids (checked against a real one), fees and path encoding. |
 | `test/arb.replay.test.mjs` | A recording of the real Base market always produces the same trades. |
-| `test/arb.node.test.mjs` | The connection: moving to another node when one is busy, and following blocks by polling. |
+| `test/arb.node.test.mjs` | The connection: moving to another node when one is busy, following blocks by polling, and asking for events in smaller groups when a node takes few kinds at once. |
 | `test/detector.test.js` | The sandwich detector, on swaps recorded from BSC. |
 
 ```
@@ -195,7 +196,7 @@ Copies Ethereum, BSC, Base and Unichain as they are right now (needs network), h
 
 `npm run check:chains` checks that every chain's public nodes answer and can do what the bot asks of them, and that the sequencers and block builders it would send to are there (nothing is sent).
 
-Results on 26 December 2026: `npm test` 113 of 113; copies of Ethereum 12 of 12, Base 8 of 8, BSC 2 of 2, Unichain 2 of 2, each with the profit received equal to the profit predicted; `check:chains` 29 of 29.
+Results on 26 December 2026: `npm test` 116 of 116; copies of Ethereum 12 of 12, Base 8 of 8, BSC 2 of 2, Unichain 2 of 2, each with the profit received equal to the profit predicted; `check:chains` 29 of 29.
 
 Nothing has been sent to a real network: no contract deployed, no bundle, no transaction. That first step is yours.
 
@@ -246,6 +247,55 @@ The bot in simulation during the same 25 minutes, free public nodes, any trade t
 
 So: the bot is correct and fast in its own code, sends in the way that costs least when it loses, and does not make money from a free public node. What is left to win is the distance to the chain and the bidding, which a live trial measures and this file cannot.
 
+### With Uniswap V4
+
+Eleven chains at once on 26 December 2026, 15:25 to 15:49 and 15:53 to 16:23 UTC (54 minutes), free public nodes, any trade that leaves more than two cents after gas:
+
+| Chain | Trades the node confirmed | Their sum | Through a V4 pool | Still there a block later | From the events to a rehearsed trade (median) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Base | 33 | $3.64, and one of $26.66 | 4, $0.39 | 0 | 0.22 to 0.29 s |
+| BSC | 17 | $2.65 | 4, $0.64 | 0 | 0.47 to 1.1 s |
+| Monad | 7 | $0.55 | 6, $0.32 | 0 | 0.23 to 0.35 s |
+| Ethereum | 4 | $0.22 | 1, $0.07 | 1, $0.05 | 0.77 to 1.0 s |
+| Arbitrum, Ink, Polygon | 5 | $0.41 | 2, $0.07 | 0 | 0.14 to 0.88 s |
+| Optimism, Avalanche, Unichain, World Chain | 0 | | | | |
+
+- **What V4 adds.** A quarter of what the bot found (17 of 66 trades, $1.50 of about $7.50 leaving the one large trade aside) goes through a V4 pool. On Monad and Ink nearly everything does. The market it sees grows much more than that: on the same recording, with V4 the bot follows 62% more swaps on Ethereum, 25% more on Base, more than twice as many on Monad, five times as many on Ink and fourteen times as many on Unichain.
+- **What V4 does not change.** Who gets there first. The census of the second half hour (`npm run study`, pools with a hook left out because a replay cannot rehearse them): on Ethereum, arbitrage bots took $14 and none of it was still there once the opening block was out; on Base they took $7.55, of which $0.98 (13%, twelve gaps) outlived its block. On Monad nobody arbitraged any of the nine gaps, worth 22 cents in all.
+- The $26.66 trade on Base (two V3 pools and a V2 pair) was confirmed by the node on the block the bot saw and gone by the next. It is one event: do not multiply it.
+- The node refused 286 other trades the bot liked. Most are tokens that tax or block their transfers; 96 went through a V4 pool: on BSC the same kind of token, on Ethereum and Base pools with a hook that would not let the trade through. Such a pool is now set aside for six hours (at once when the PoolManager names the hook, otherwise after three refusals) instead of being asked again every ten minutes.
+- BSC's public nodes could not serve the history the census needs that afternoon (timeouts), so BSC has no census row here.
+
+Three things this measurement found and fixed: BSC's public nodes take few kinds of event per request, and with V4's three more the bot started there with no history; a thin V4 pool on a copy of Unichain had to move further than the ticks the bot reads, and the trade stopped short (it now reads further out and took the whole $35.65); and the hooks above.
+
+### Against the bots that win
+
+What can be measured from outside, on the same recordings. The winners' figures are medians over the arbitrages the census saw them make.
+
+| | This bot | The winners |
+| --- | --- | --- |
+| Gas of a trade | 174,000 (V4 + V4) to 225,000 on a local chain. On copies of Ethereum and Base, for trades far larger than the ones above: 200,000 to 340,000 through V4, 189,000 to 363,000 through V2 and V3 | Ethereum 339,000; Base 427,000; Ink 1,069,000 |
+| Cost of arriving late | A look: 45,000 to 55,000 gas. Nothing at all where it sends bundles | A failed trade: 352,000 gas (Base, morning census) |
+| Time to decide, per block | 0.04 ms on Base, 1.1 ms on Ethereum (99% of blocks under 9 ms), V4 included | Not visible from outside |
+| When it acts | After the block is out, 0.2 to 1 s later through a public node | Inside the block that opens the gap: all of Ethereum's arbitrage and 87% of Base's |
+| Fees and tips, as a share of the gain | Learned, starting at 30% (70% with block builders) | Ethereum 24% plus what goes to builders directly; Base 31% (81% in the morning); Ink 82% |
+| Gaps still open when it gets there | 1.7% (4 of 232) | |
+
+Read the last two rows first. The bot spends no more than the winners when it trades (less between two V4 pools), seven times less when it loses, and it decides in about a millisecond. None of that makes it the best bot in the market: the winners are in the block before this bot has heard of it, and no amount of efficiency afterwards makes up for that. It is built not to lose money finding that out.
+
+### What to expect
+
+There is no yearly return to quote, because there is no capital at work: the pool lends what the trade needs and takes it back in the same transaction. The only money you put in is gas for the operator key (about $100 to $200 covers Ethereum and a few rollups), and ten times more of it would not earn a cent more. What the measurements support, for a day like 26 December 2026 (a Saturday in a holiday week, so a quiet one):
+
+| Setup | What it could collect | What it costs |
+| --- | --- | --- |
+| As it is, free public nodes | The gaps that outlive a block: $0.24 in 2.25 hours on Ethereum, nothing elsewhere. About **$0 to $3 a day** | Nothing fixed. On Ethereum and BSC a lost bundle is free; elsewhere late looks, capped by `MAX_DAILY_LOSS_USD` |
+| The same, winning some of the auctions for the next block on Ethereum | Gaps closed in the very next block were worth $10 in 2.25 hours (about $110 a day, one $8.54 trade being most of it). Winning 10% to 30% of them and keeping 30%: **$3 to $10 a day** | The share offered to builders, already counted |
+| A node of your own next to each sequencer | A part of what outlives its block on Base: $47 to $90 a day among some twenty bots, the winners keeping 20% to 70% | About $17 a day per chain: more than it is likely to bring at this volume |
+
+These are estimates from a few hours of one quiet day, not a promise, and the middle row has never been tried: nothing has been sent to a real network. `npm run study` on your own recordings of working days, and then a live trial with small amounts, are the only things that turn them into facts.
+
+
 ## Speed
 
 `npm run bench` replays a recording of the market through the decision code, with no network, and prints the time per block and a fingerprint of every trade proposed. The fingerprint must stay the same when the code is made faster. Record your own market with `ARB_CAPTURE=file.json.gz npm start base`.
@@ -261,6 +311,8 @@ Time the bot takes to decide, over a whole recording (the same trades proposed b
 | BSC, worst block | 151 ms | 12.5 ms | |
 
 What did it: looking at each cycle in floating point first and doing the exact integer math only for the few that can pay for their gas; not building any object or text key per cycle; and giving every pool the same shape in memory. What dominates now is the network: a round trip to the node costs a hundred times more than the decision.
+
+With Uniswap V4 on, on the recordings of 26 December (`npm run bench <recording>`, `V4=0` to compare): Ethereum, 172 blocks and 1,258 pools, 1.1 ms a block (0.3 ms without V4, which has 895 pools); Base, 7,994 blocks and 2,730 pools, 0.041 ms a block (0.029 ms without, 1,100 pools); the worst block 13 ms.
 
 ## Sandwich detector
 
