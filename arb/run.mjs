@@ -21,13 +21,16 @@ import { ALL_TOPICS } from "./events.mjs";
 import { Capture } from "./capture.mjs";
 import { rehearse } from "./executor.mjs";
 import { endpoints, fetchLogs, httpRpc, watchBlocks } from "./node.mjs";
-import { operatorOf, sendTrade } from "./send.mjs";
+import { Learner } from "./learn.mjs";
+import { LOOK_GAS_PER_POOL, operatorOf, sendTrade } from "./send.mjs";
 
 const args = process.argv.slice(2);
 const live = args.includes("--live");
 const wanted = args.find((a) => !a.startsWith("--")) ?? process.env.CHAIN;
 // A chain of your own: a JSON file with the same fields as an entry of chains.mjs, plus "name".
-const chain = wanted?.endsWith(".json") ? JSON.parse(readFileSync(wanted, "utf8")) : CHAINS[wanted];
+let chain = wanted?.endsWith(".json") ? JSON.parse(readFileSync(wanted, "utf8")) : CHAINS[wanted];
+// V4=0: leave Uniswap V4 out (to compare what the bot finds with and without it).
+if (chain && process.env.V4 === "0") chain = { ...chain, v4: undefined };
 if (!chain) {
   console.error(`Usage: node arb/run.mjs <chain | chain.json> [--live]\nChains: ${Object.keys(CHAINS).join(", ")}`);
   process.exit(1);
@@ -36,6 +39,13 @@ const name = chain.name ?? wanted;
 const env = process.env;
 const minNetUsd = Number(env.MIN_NET_USD ?? 0.02);
 const tipShare = Number(env.TIP_SHARE ?? chain.tipShare ?? 0.3);
+// What the bot has learned from its own results on this chain (ARB_MODEL=0: learn nothing, decide nothing).
+// TIP_SHARE fixes the share of the profit to offer; without it the bot finds what is enough.
+const learner =
+  env.ARB_MODEL === "0" ? null : new Learner({ file: env.ARB_MODEL ?? `.arb/model-${name}.json`, maxDailyLossUsd: Number(env.MAX_DAILY_LOSS_USD ?? 5), prefer: tipShare });
+// A dry run learns by watching: was the gap still there a block later? (It counts half.) Live, only
+// what was sent teaches: a gap that is gone may be one the bot itself has just taken.
+const watched = (trade, made, reactMs) => !live && learner?.learn(trade, { made, weight: 0.5, reactMs });
 // PRIVATE=0: send to the node like any transaction even where builders take private bundles.
 const relays = env.PRIVATE === "0" ? [] : env.RELAYS ? endpoints(env.RELAYS).map((url) => ({ url, style: env.RELAY_STYLE ?? chain.relays?.[0]?.style ?? "flashbots" })) : (chain.relays ?? []);
 const httpUrls = endpoints(env.RPC_HTTP ?? chain.http); // several nodes: the next one takes over when one is busy
@@ -96,6 +106,7 @@ bot.onReject = (c, why, result) => {
   if (why.startsWith("pays")) return record(entry);
   if (result?.gone) {
     verdicts.tooLate++;
+    watched(c, false, Date.now() - arrived);
     return record(entry);
   }
   if (live || result?.block !== "latest") {
@@ -104,9 +115,11 @@ bot.onReject = (c, why, result) => {
   }
   rehearse(rpc, account, c.cycle, c.amountIn, { withGas: false, block: current }).then((then) => {
     verdicts[then.error ? "misjudged" : "tooLate"]++;
+    if (!then.error) watched(c, false, Date.now() - arrived);
     record({ ...entry, onOurBlock: then.error ?? "ok" });
   });
 };
+const kindOf = (pool) => (pool.v4 ? (pool.hooked ? "v4hook" : "v4") : pool.v3 ? "v3" : "v2");
 const say = (...parts) => console.log(`[${new Date().toISOString().slice(11, 23)}] ${name}`, ...parts);
 const symbol = (token) => chain.bases[token]?.symbol ?? token.slice(0, 8);
 const record = (entry) => env.ARB_LOG && appendFileSync(env.ARB_LOG, JSON.stringify({ chain: name, ...entry }) + "\n");
@@ -139,7 +152,11 @@ try {
 }
 const ready = [...bot.book.pools.values()].filter((p) => !p.ignored && !p.early).length;
 say(`${live ? "LIVE" : "dry run"}: ${ready} pools known after ${Date.now() - started} ms, min profit $${minNetUsd}`);
-if (live) say(relays.length ? `trades go as private bundles to ${relays.length} block builders, offering ${tipShare * 100}% of the profit` : `trades go to ${env.RPC_SEND ?? chain.send ?? "the node"}, offering ${tipShare * 100}% of the profit`);
+if (live) {
+  const offering = env.TIP_SHARE || !learner ? `offering ${tipShare * 100}% of the profit` : `offering what has been enough so far (now ${Math.round(learner.share({ sure: true }) * 100)}% of the profit)`;
+  say(relays.length ? `trades go as private bundles to ${relays.length} block builders, ${offering}` : `trades go to ${env.RPC_SEND ?? chain.send ?? "the node"}, ${offering}`);
+  if (learner) say(`${learner.summary()}; it stops for the day at $${learner.maxDailyLossUsd} lost`);
+}
 
 const FEE_SWEEP_MS = 30_000;
 let newest = 0;
@@ -159,12 +176,13 @@ async function onBlock(number, logs, arrivedAt) {
   capture?.block(number, logs);
   const confirmed = await bot.onLogs(logs);
   for (const trade of confirmed) {
-    const route = trade.cycle.map((h) => h.pool.address.slice(0, 8) + (h.pool.v3 ? "(v3)" : "(v2)")).join(" > ");
+    const route = trade.cycle.map((h) => h.pool.address.slice(0, 8) + `(${kindOf(h.pool)})`).join(" > ");
     const entry = {
       block: number,
       key: trade.key,
       base: symbol(trade.base),
       hops: trade.cycle.length,
+      kinds: trade.cycle.map((h) => kindOf(h.pool)),
       netUsd: +trade.netUsd.toFixed(4),
       profitUsd: +trade.profitUsd.toFixed(4),
       gasUsd: +trade.gasUsd.toFixed(4),
@@ -173,6 +191,7 @@ async function onBlock(number, logs, arrivedAt) {
     };
     // Its pools were known to be sound: live, it left this long after the events, without waiting for the rehearsal.
     if (trade.quick) entry.quickMs = trade.quickMs;
+    if (learner) entry.chance = +learner.chance(trade, { reactMs: entry.reactMs }).toFixed(3);
     if (!open.has(trade.key)) {
       say(`#${number} +$${entry.netUsd} in ${entry.base} (gas $${entry.gasUsd}) ${route}, ${entry.reactMs} ms after the events arrived`);
       open.set(trade.key, { ...entry, trade, firstSeen: seenAt, lastOk: seenAt });
@@ -188,13 +207,27 @@ async function send(trade, number) {
     const { engine } = bot;
     // The contract trades only if the gap still covers the gas of trading; otherwise it stops at the look.
     const gasGuess = engine.gasGuess(trade.cycle);
-    const gasUsd = (Number(trade.gas ?? BigInt(gasGuess)) * Number(engine.gasPrice) * engine.nativeUsd) / 1e18;
+    const usdOfGas = (gas) => (Number(gas) * Number(engine.gasPrice) * engine.nativeUsd) / 1e18;
+    const gasUsd = usdOfGas(trade.gas ?? BigInt(gasGuess));
+    // Is it worth sending? Arriving late costs a look at the pools; through block builders, nothing.
+    const reactMs = Date.now() - arrived;
+    // (Measured: 45,000 to 55,000 gas for two pools. The tip is paid per unit of gas, so a look pays its part of it.)
+    const lookGas = 21_000 + 15_000 * trade.cycle.length;
+    const allowed = Number(LOOK_GAS_PER_POOL) * trade.cycle.length;
+    const paidFor = trade.gas ? Number(trade.gas) + allowed : (gasGuess + allowed) * 1.5; // the gas the tip is spread over: see sendTrade
+    const [lossUsd, tipLost] = relays.length ? [0, 0] : [usdOfGas(lookGas), lookGas / paidFor];
+    const plan = learner?.decide(trade, { lossUsd, tipLost, share: env.TIP_SHARE ? tipShare : undefined, reactMs }) ?? { send: true, share: tipShare };
+    if (!plan.send) {
+      say(`#${number} not sent ($${trade.netUsd.toFixed(4)} expected): ${plan.why}`);
+      record({ event: "skipped", why: plan.why, chance: +plan.chance.toFixed(3), expectedNetUsd: +trade.netUsd.toFixed(4) });
+      return;
+    }
     const sent = await sendTrade(operator, trade, {
       gasPrice: engine.gasPrice,
       nativeUsd: engine.nativeUsd,
-      tipShare,
+      tipShare: plan.share,
       // What the trade must leave to be worth making: its gas and the tip offered.
-      minProfit: engine.fromUsd(trade.base, gasUsd + Math.max(0, trade.netUsd) * tipShare),
+      minProfit: engine.fromUsd(trade.base, gasUsd + Math.max(0, trade.netUsd) * plan.share),
       gasGuess,
       block: number,
       waitMs: Math.max(100, chain.blockSeconds * 500),
@@ -207,7 +240,13 @@ async function send(trade, number) {
       : sent.ok === undefined ? "not seen in a block yet"
       : `reverted in block ${sent.block} (${sent.gasUsed} gas${trade.gas ? `, ${trade.gas} in the rehearsal` : ""})`;
     say(`#${number} sent ${sent.hash}${trade.gas ? "" : " without rehearsal"}: ${outcome}`);
-    record({ event: "sent", hash: sent.hash, ok: sent.ok, late: sent.late, missed: sent.missed, quick: !trade.gas, block: sent.block, gasUsed: sent.gasUsed?.toString(), expectedNetUsd: +trade.netUsd.toFixed(4) });
+    record({ event: "sent", hash: sent.hash, ok: sent.ok, late: sent.late, missed: sent.missed, quick: !trade.gas, block: sent.block, gasUsed: sent.gasUsed?.toString(), expectedNetUsd: +trade.netUsd.toFixed(4), share: plan.share, chance: plan.chance });
+    // What it teaches. A revert says nothing about the share offered: the pools were not what they seemed.
+    if (sent.ok !== undefined || sent.missed) {
+      const cost = sent.missed ? 0 : (Number(sent.feeWei ?? 0n) * engine.nativeUsd) / 1e18;
+      const reverted = sent.ok === false && !sent.late && !sent.missed;
+      learner?.learn(trade, { made: sent.ok === true, usd: sent.ok ? trade.profitUsd - cost : -cost, share: reverted ? undefined : plan.share, reactMs });
+    }
     // A trade that reverts although the contract had just looked: its pools are not what they seemed.
     if (sent.ok === false && !sent.late && !sent.missed) bot.distrust(trade.cycle);
   } catch (error) {
@@ -234,6 +273,8 @@ if (!live) {
       open.delete(key);
       const lastedMs = item.lastOk - item.firstSeen;
       say(`opportunity of $${item.netUsd} lasted ${(lastedMs / 1000).toFixed(1)} s (${Math.round(lastedMs / 1000 / chain.blockSeconds)} blocks)`);
+      // Still there a block later: a bot at this distance would have had it.
+      watched(item.trade, lastedMs >= Math.max(900, chain.blockSeconds * 1000), item.reactMs);
       record({ event: "closed", key, block: item.block, netUsd: item.netUsd, lastedMs });
     }
   }, 1000).unref();
@@ -243,6 +284,7 @@ const summary = () => {
   const s = bot.stats;
   const late = verdicts.tooLate ? `, ${verdicts.tooLate} taken by someone faster` : "";
   say(`${blocksSeen} blocks, ${s.logs} events, ${bot.book.pools.size} pools, ${s.candidates} candidates, ${s.confirmed} confirmed, ${s.failed} refused by the node${late}`);
+  if (learner?.results) say(learner.summary());
 };
 setInterval(summary, 60_000).unref();
 for (const signal of ["SIGINT", "SIGTERM"]) {

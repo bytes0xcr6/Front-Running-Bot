@@ -17,7 +17,7 @@ import { keccak256, toHex } from "viem";
 import { attemptData, executeData } from "./executor.mjs";
 
 // What `attempt` spends looking at one pool before it trades (measured: 20,000 to 27,000 on real pools).
-const LOOK_GAS_PER_POOL = 30_000n;
+export const LOOK_GAS_PER_POOL = 30_000n;
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const hex = (n) => "0x" + n.toString(16);
@@ -66,7 +66,7 @@ export async function bundleRequest(relay, raw, targetBlock, identity) {
  *                  block (the block the trade was found on: bundles aim at the ones after it),
  *                  blocksAhead (how many blocks a bundle is offered for), waitMs between looks
  *                  for the receipt, tries
- * @returns { hash, ok, late, missed, block, gasUsed, relays }.
+ * @returns { hash, ok, late, missed, block, gasUsed, feeWei, relays }.
  *          ok: the trade was made.
  *          late: the contract looked, found the gap gone and stopped (cheap).
  *          missed: no builder included the bundle; it cost nothing.
@@ -138,7 +138,10 @@ export async function sendTrade(operator, trade, { gasPrice, nativeUsd, tipShare
       // A trade moves tokens, and tokens log their transfers; a look that found nothing logs nothing.
       const done = receipt.status === "0x1";
       const traded = done && receipt.logs.length > 0;
-      return { hash, ok: traded, late: done && !traded, block: Number(receipt.blockNumber), gasUsed: BigInt(receipt.gasUsed), relays: accepted };
+      const gasUsed = BigInt(receipt.gasUsed);
+      // What it cost in the end, tip included (a look that found nothing pays the tip on its gas too).
+      const feeWei = gasUsed * BigInt(receipt.effectiveGasPrice ?? gasPrice + tip);
+      return { hash, ok: traded, late: done && !traded, block: Number(receipt.blockNumber), gasUsed, feeWei, relays: accepted };
     }
     // The blocks the bundle was offered for have gone by without it: it was not included.
     if (inPrivate && Number(await rpc("eth_blockNumber")) > lastTarget) {
