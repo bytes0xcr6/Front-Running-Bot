@@ -129,11 +129,12 @@ describe("what the hints were worth", () => {
   const swapHint = (hash, extra = {}) => ({ ...readHint({ hash: hintId(hash), logs: [{ address: POOL, topics: [TOPIC.v3Swap, ZERO, ZERO], data: extra.data ?? "0x" }] }), at: 1_000_000, times: 1 });
 
   test("what became of a gap, and what its hint let a searcher see", () => {
-    assert.equal(fate(gap(tx(1), behind)), "taken right behind it");
-    assert.equal(fate(gap(tx(1), { ...behind, closedIndex: 9, pace: "same block, later" })), "taken later in the same block");
-    assert.equal(fate(gap(tx(1), { ...behind, closedBlock: 11, pace: "next block" })), "taken in a later block");
-    assert.equal(fate(gap(tx(1), { closedBlock: 10, how: "ordinary trade", pace: "same block, very next transaction" })), "closed by an ordinary trade");
-    assert.equal(fate(gap(tx(1), { how: "nobody", pace: "still open at the end" })), "nobody took it while we watched");
+    assert.equal(fate(gap(tx(1), behind)), "closed right behind it");
+    assert.equal(fate(gap(tx(1), { ...behind, closedIndex: 9, pace: "same block, later" })), "closed later in the same block");
+    assert.equal(fate(gap(tx(1), { ...behind, closedBlock: 11, pace: "next block" })), "closed in a later block");
+    // A searcher that goes partly through an exchange the bot does not follow looks like an ordinary trade: its place tells.
+    assert.equal(fate(gap(tx(1), { closedBlock: 10, closedIndex: 4, how: "ordinary trade", pace: "same block, very next transaction" })), "closed right behind it");
+    assert.equal(fate(gap(tx(1), { how: "nobody", pace: "still open at the end" })), "nobody closed it while we watched");
 
     assert.equal(sight(swapHint(tx(1)), gap(tx(1))), "the pool, no amounts");
     assert.equal(sight(swapHint(tx(1), { data: "0x" + "22".repeat(64) }), gap(tx(1))), "the pool and the amounts");
@@ -162,7 +163,7 @@ describe("what the hints were worth", () => {
     const transactions = new Map([[tx(50), { profitUsd: 5 }]]);
     const asked = [];
     // The winner used 300,000 gas at 3 gwei on a base fee of 1: 0.0006 ETH of tip, $1.20 at $2,000, of the $5 it made.
-    const receipt = async (hash) => (asked.push(hash), { to: "0xb07", gasUsed: 300_000, gasPrice: "0xb2d05e00", block: 10 });
+    const receipt = async (hash) => (asked.push(hash), { to: hash === tx(50) ? "0xb07" : "0xsomebody", from: "0x" + hash.slice(-4), gasUsed: 300_000, gasPrice: "0xb2d05e00", block: 10 });
     const report = await backrunReport({ hints, blocks, gaps, transactions, receipt, nativeUsd: 2000 });
 
     assert.deepEqual(report.hints, { heard: 5, announcingASwap: 4, withAmounts: 0, bundles: 1, bundlesAnnouncingASwap: 1 });
@@ -170,16 +171,16 @@ describe("what the hints were worth", () => {
     assert.deepEqual(report.gaps.all, { count: 4, usd: 14.5 });
     assert.deepEqual(report.gaps.openedByAHintedTransaction, { count: 3, usd: 6.5 });
     assert.deepEqual(report.gaps.bySight, [
-      { name: "the pool, no amounts", count: 2, usd: 6 },
-      { name: "nothing about a swap", count: 1, usd: 0.5 },
+      { name: "the pool, no amounts", count: 2, usd: 6, arbitrages: 2 },
+      { name: "nothing about a swap", count: 1, usd: 0.5, arbitrages: 0 },
     ]);
     assert.deepEqual(report.gaps.byFate, [
-      { name: "taken right behind it", count: 1, usd: 4 },
-      { name: "taken in a later block", count: 1, usd: 2 },
-      { name: "nobody took it while we watched", count: 1, usd: 0.5 },
+      { name: "closed right behind it", count: 1, usd: 4, arbitrages: 1 },
+      { name: "closed in a later block", count: 1, usd: 2, arbitrages: 1 },
+      { name: "nobody closed it while we watched", count: 1, usd: 0.5, arbitrages: 0 },
     ]);
     assert.deepEqual({ count: report.visible.count, usd: report.visible.usd, unclaimed: report.visible.unclaimed }, { count: 2, usd: 6, unclaimed: { count: 1, usd: 2 } });
-    assert.deepEqual(asked, [tx(50)], "only those who traded right behind a hinted transaction are looked up");
+    assert.deepEqual(asked, [tx(50), tx(92)], "only those who traded right behind a hinted transaction are looked up, and who went right before it");
     assert.equal(report.winners.looked, 1);
     assert.equal(report.winners.medianGasUsed, 300_000);
     assert.ok(Math.abs(report.winners.medianTipShareOfProfit - 0.24) < 1e-9);
@@ -192,6 +193,21 @@ describe("what the hints were worth", () => {
     assert.match(text, /opened by a hinted transaction: 3, \$6\.50/);
     assert.match(text, /could see coming \(the hint named one of their pools\): 2, \$6\.00/);
     assert.match(text, /24%/);
+  });
+});
+
+describe("a sandwich is not a gap left for the taking", () => {
+  const tx = (n) => "0x" + n.toString(16).padStart(64, "0");
+
+  test("the same bot right before the transaction and right behind it is told apart", async () => {
+    const hint = { ...readHint({ hash: hintId(tx(1)), logs: [{ address: POOL, topics: [TOPIC.v3Swap, ZERO, ZERO], data: "0x" }] }), at: 1_000_000, times: 1 };
+    const blocks = { 10: { timestamp: 1006, baseFee: "0x0", txs: [tx(40), tx(1), tx(41)] } };
+    const gaps = [{ pools: [POOL, "0xbbb"], kinds: "v3+v2", netUsd: 9, openedBlock: 10, openedIndex: 1, openedBy: tx(1), closedBlock: 10, closedIndex: 2, closedBy: tx(41), how: "arbitrage on the same pools" }];
+    const receipt = async (hash) => ({ to: hash === tx(1) ? "0xrouter" : "0xb07", from: "0x" + hash.slice(-4), gasUsed: 200_000, gasPrice: "0x0", block: 10 });
+    const report = await backrunReport({ hints: [hint], blocks, gaps, receipt, nativeUsd: 2000 });
+    assert.deepEqual(report.gaps.byFate.map((row) => [row.name.split(":")[0], row.count]), [["sandwiched", 1]]);
+    assert.deepEqual(report.visible.unclaimed, { count: 0, usd: 0 });
+    assert.equal(report.winners.looked, 0, "what a sandwich pays says nothing of what a place behind costs");
   });
 });
 
@@ -287,7 +303,7 @@ describe("right behind a hinted transaction, on a local chain", () => {
     assert.equal(report.landed.count, 1);
     assert.equal(report.gaps.openedByAHintedTransaction.count, 1);
     assert.deepEqual(report.gaps.bySight.map((row) => row.name), ["the pool, no amounts"]);
-    assert.deepEqual(report.gaps.byFate.map((row) => row.name), ["taken right behind it"]);
+    assert.deepEqual(report.gaps.byFate.map((row) => row.name), ["closed right behind it"]);
     assert.equal(report.examples[0].openedBy, theirs);
     assert.equal(report.examples[0].closedBy, ours[0]);
     assert.equal(report.winners.looked, 1);

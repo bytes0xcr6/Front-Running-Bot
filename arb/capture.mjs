@@ -6,6 +6,7 @@ import { gunzipSync, gzipSync } from "node:zlib";
 import { Book, usable } from "./book.mjs";
 import { Engine } from "./engine.mjs";
 import { ALL_TOPICS } from "./events.mjs";
+import { feesAt } from "./loader.mjs";
 import { fetchLogs } from "./node.mjs";
 
 // JSON has no big integers: they are written as digits followed by "n".
@@ -63,6 +64,39 @@ export async function eventPositions(path, capture, chain, rpc) {
   await Promise.all([worker(), worker(), worker()]);
   writeFileSync(positionsPath, JSON.stringify(Object.fromEntries(positions)));
   return positions;
+}
+
+/**
+ * The fees that move. On some V3 style exchanges (Aerodrome Slipstream and its
+ * kind) a pool's fee follows the market, from one block to the next, and a
+ * recording only holds the fee each pool had when the bot first met it. This
+ * finds the pools whose fee moved while recording and reads what it was at
+ * the end of every block in which they traded: Map block -> [[address, fee]],
+ * the block before the first holding where each started. Read from the node,
+ * which must still hold those blocks, and kept next to the recording.
+ */
+export async function feeHistory(path, capture, chain, rpc) {
+  const feesPath = path.replace(/\.json\.gz$/, "") + ".fees.json";
+  const load = (text) => new Map(Object.entries(read(text)).map(([block, fees]) => [Number(block), fees]));
+  if (existsSync(feesPath)) return load(readFileSync(feesPath, "utf8"));
+  const first = capture.blocks[0][0];
+  const last = capture.blocks.at(-1)[0];
+  // Uniswap V4 and Infinity pools say their fee with every swap, and Algebra's is learned from them.
+  const pools = Object.entries(capture.pools).filter(([, meta]) => meta?.v3 && !meta.v4 && !meta.algebra).map(([address]) => address);
+  const [start, middle, end] = await Promise.all([first - 1, (first + last) >> 1, last].map((block) => feesAt(rpc, pools, block, chain.multicall)));
+  const moved = new Set(pools.filter((address) => new Set([start, middle, end].map((fees) => fees.get(address)).filter((fee) => fee !== undefined)).size > 1));
+  const history = new Map([[first - 1, [...moved].filter((address) => start.has(address)).map((address) => [address, start.get(address)])]]);
+  const busy = capture.blocks.map(([number, logs]) => [number, [...new Set(logs.map((log) => log[0]).filter((address) => moved.has(address)))]]).filter(([, traded]) => traded.length);
+  let next = 0;
+  const worker = async () => {
+    while (next < busy.length) {
+      const [number, traded] = busy[next++];
+      history.set(number, [...(await feesAt(rpc, traded, number, chain.multicall))]);
+    }
+  };
+  await Promise.all([worker(), worker(), worker(), worker()]);
+  writeFileSync(feesPath, write(Object.fromEntries(history)));
+  return history;
 }
 
 /**

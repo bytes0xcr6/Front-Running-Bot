@@ -11,7 +11,7 @@
 // (and kept next to the recording for the next run).
 import { writeFileSync } from "node:fs";
 import { CHAINS } from "../arb/chains.mjs";
-import { eventPositions, loadCapture } from "../arb/capture.mjs";
+import { eventPositions, feeHistory, loadCapture } from "../arb/capture.mjs";
 import { endpoints, httpRpc } from "../arb/node.mjs";
 import { census, summarise } from "../arb/study.mjs";
 
@@ -36,9 +36,17 @@ const first = capture.blocks[0][0];
 const last = capture.blocks.at(-1)[0];
 const positions = await eventPositions(path, capture, chain, rpc); // "block:logIndex" -> [transaction index, hash]
 
+// Fees that move (Slipstream and its kind) are read from the node for every recorded block.
+let fees = null;
+try {
+  fees = await feeHistory(path, capture, chain, rpc);
+} catch (error) {
+  console.error(`The node no longer holds the recorded blocks (${error.message.slice(0, 80)}): pools whose fee moves are taken to charge what they did when first met, which overstates their gaps.`);
+}
+
 // ---- Replay, one transaction at a time ----
 
-const { gaps: all, transactions: txs, counts, engine } = census(capture, chain, positions, { minNetUsd });
+const { gaps: all, transactions: txs, counts, engine } = census(capture, chain, positions, { minNetUsd, fees });
 const closed = all.filter((o) => o.closedBy !== undefined);
 
 // ---- What the winners paid ----

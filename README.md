@@ -18,7 +18,8 @@ Measure before you believe anything, including this file. `npm run study` replay
 - **The bot's own best finds were on Ethereum**: three trades worth $8.69 in those 25 minutes, the biggest of them ($8.54) still there a whole block later. Those are won by offering block builders a share of the profit in a private bundle, which the bot now does.
 - With free public nodes and public sending it is **not** profitable. What it takes to give it a chance is below; whether it then pays is something only a live trial with small amounts can tell.
 - **Measured again with Uniswap V4**, eleven chains for 54 minutes the same afternoon: the bot found 66 trades that the node confirmed, 17 of them through a V4 pool, and exactly one was still there a block later. Of 232 gaps seen over the whole day, 4 lasted a block (1.7%). See [With Uniswap V4](#with-uniswap-v4) and [What to expect](#what-to-expect).
-- **And again with Algebra and PancakeSwap Infinity**, seven chains for 40 minutes that evening: 73 trades the node confirmed ($10.18), 16 of them through an Algebra pool and one through an Infinity pool. Not one was still there a block later. The new pools widen what the bot sees; they do not change who gets there first. See [With Algebra and PancakeSwap Infinity](#with-algebra-and-pancakeswap-infinity) and [Other ways to earn](#other-ways-to-earn-researched-not-built).
+- **And again with Algebra and PancakeSwap Infinity**, seven chains for 40 minutes that evening: 73 trades the node confirmed ($10.18), 16 of them through an Algebra pool and one through an Infinity pool. Not one was still there a block later. The new pools widen what the bot sees; they do not change who gets there first. See [With Algebra and PancakeSwap Infinity](#with-algebra-and-pancakeswap-infinity) and [Other ways to earn](#other-ways-to-earn).
+- **MEV-Share, listened to for 48 minutes** on Ethereum that night, nothing sent: six of the transactions it announced opened a gap this bot can close, $219 in all. Each was then tried for real on a local copy of its block, with the contract placed right behind the transaction: it collected $217 for 41 cents of gas. Two of the six ($140) were sandwiches by another bot, which is not a place to bid for; two ($77) had nobody right behind them. It is the first thing measured here that the bot could have won, and it rests on two events. See [MEV-Share, measured](#mev-share-measured).
 
 ### What you need for it to pay
 
@@ -204,6 +205,7 @@ npm test
 | `test/arb.live.test.mjs` | The program itself, started with `--live` against a local chain as a user would start it: it follows the chain, finds the gap a trader opens, sends the trade and the owner is paid. Once sending directly, once through a stand-in block builder. And against a rival that is always faster: each loss costs a look, the day's limit stops it after the losses it allows, and after a restart it still does not send. |
 | `test/arb.send.test.mjs` | Private bundles: a winning trade is included with the agreed tip; a trade that lost the race is never included and costs not a wei; requests are signed with the identity key; BSC builders get their own format. |
 | `test/arb.study.test.mjs` | The census tells arbitrage from ordinary trades and the same block from the next. |
+| `test/arb.mevshare.test.mjs` | MEV-Share, without sending: hints are read as the stream gives them (one checked against the real transaction it announced), the stream is picked up again when it drops, hints are matched to the transactions that landed and to the gaps they opened, and a sandwich is told apart from a gap left for the taking. On a local chain: the contract trades right behind a transaction of which it knows only the pool, in the same block, with the cycle that runs the wrong way costing a look. |
 | `test/arb.unit.test.mjs` | The pool math, fee learning, sizing and the engine's choices; V4 and Infinity pool ids (each checked against a real one), fees and path encoding; the fee an Algebra swap was charged. |
 | `test/arb.replay.test.mjs` | A recording of the real Base market always produces the same trades. |
 | `test/arb.node.test.mjs` | The connection: moving to another node when one is busy, following blocks by polling, and asking for events in smaller groups when a node takes few kinds at once. |
@@ -217,7 +219,7 @@ Copies Ethereum, BSC, Base, Unichain, Polygon and Arbitrum as they are right now
 
 `npm run check:chains` checks that every chain's public nodes answer and can do what the bot asks of them, that PancakeSwap Infinity's contracts are where the settings say, and that the sequencers and block builders it would send to are there (nothing is sent).
 
-Results on 26 December 2026: `npm test` 139 of 139; copies of Ethereum 12 of 12, Base 10 of 10, BSC 3 of 3, Unichain 2 of 2, Polygon 2 of 2 and Arbitrum 1 of 1, each with the profit received equal to the profit predicted (through pools that set their fee again in each block, Algebra and Slipstream, within 0.05% of it); `check:chains` 29 of 29 in one run, and in three others Arc's public WebSocket or BSC's history did not answer in time: use your own nodes.
+Results on 26 December 2026: `npm test` 148 of 148; copies of Ethereum 12 of 12, Base 10 of 10, BSC 3 of 3, Unichain 2 of 2, Polygon 2 of 2 and Arbitrum 1 of 1, each with the profit received equal to the profit predicted (through pools that set their fee again in each block, Algebra and Slipstream, within 0.05% of it); `check:chains` 29 of 29 in one run, and in three others Arc's public WebSocket or BSC's history did not answer in time: use your own nodes.
 
 Nothing has been sent to a real network: no contract deployed, no bundle, no transaction. That first step is yours.
 
@@ -308,6 +310,50 @@ Seven chains at once on 26 December 2026, 17:31 to 18:11 UTC (40 minutes), free 
 - On Arbitrum the node refused twelve trades through a V3 pool that held $64 and priced its token at a thirteenth of what the other pool did: a token nobody can sell. The rehearsal is what tells these apart, and why nothing is sent without one through a pool that has not earned trust.
 - The machine was also running the test suites, and Base's public node answered "usage limit" 5,588 times: the reaction times of this run (0.24 to 0.44 s on Polygon, Base and Avalanche, several seconds on BSC and Arbitrum) say nothing about the bot. The figures in [With Uniswap V4](#with-uniswap-v4) do.
 
+### MEV-Share, measured
+
+Users of some wallets and private RPCs let [MEV-Share](https://docs.flashbots.net/flashbots-mev-share/introduction) announce their pending transaction, so that searchers bid to trade right *behind* it; most of the bid is paid back to the user. A bundle may only name the user's transaction first: the MEV-Share node refuses anything placed before it. This is how a trade can be known before its block without watching anybody's mempool, and without the user losing by it.
+
+```
+npm run mevshare listen hints.jsonl 50 &            # the public stream of hints, for 50 minutes
+ARB_CAPTURE=eth.json.gz npm start ethereum          # the chain itself, at the same time (Ctrl-C saves it)
+npm run mevshare -- report hints.jsonl eth.json.gz --out report.json --replay 6
+```
+
+`listen` only reads. `report` matches each hint to the transaction that landed (a hint is named by the hash of its transaction's hash), takes from the census the gaps those transactions opened, and says what the hint let a searcher see and what became of each gap. `--replay` then tries the largest for real, each on a local copy of the chain: the block before, the transactions of the gap's block run again in order up to the announced one, and the contract right behind it, where a bundle would have been. A replay counts only if every pool of the gap gave on the copy the same events, with the same figures, as on the chain. Nothing leaves the machine but questions to a node.
+
+Ethereum, 26 December 2026, 19:24 to 20:12 UTC (239 blocks, 5,462 swaps in 1,473 pools), free public nodes:
+
+| | |
+| --- | ---: |
+| Hints heard | 28,151 |
+| of them bundles of several transactions, which cannot be followed to a block | 26,761 |
+| Hints announcing a swap (with its amounts) | 2,248 (1,474) |
+| Single transactions that landed while recording (announcing a swap) | 721 (632), 5.0 s after the hint |
+| Gaps in the recording worth more than half a cent after gas | 47, $318 |
+| **opened by an announced transaction** | **6, $219** |
+
+All six hints gave the pool and the amounts. Each gap, tried again on a copy of its block:
+
+| The census said | The contract collected | Gas used | Gas at that block's price | What happened on the chain |
+| ---: | ---: | ---: | ---: | --- |
+| $130.04 | $130.09 | 209,402 | $0.09 | Sandwiched: the same bot traded right before the user and right behind |
+| $65.13 | $63.89 | 753,936 | $0.11 | Nobody right behind. Closed by another trade seven places later |
+| $13.24 | $13.32 | 436,664 | $0.09 | Nobody right behind. Closed later in the block |
+| $9.74 | $9.80 | 260,032 | $0.04 | Sandwiched |
+| $1.06 | $0.00 | 64,778 | $0.02 | Closed by the very next transaction. The contract found nothing worth trading and stopped at the look |
+| $0.02 | $0.08 | 489,154 | $0.07 | Closed by the very next transaction |
+
+- **It works where it has not before.** Every trade the bot found on confirmed blocks was gone by the next one. Here the contract, in the place a bundle gets, collected $217 of the $219 the census expected, for 41 cents of gas.
+- **What was there for a backrun: two gaps, $77, in 48 minutes.** The two sandwiches ($140) are not a place anybody can bid for: the bot that took them had also traded in front of the user. MEV-Share does not allow that, so those transactions must have been visible somewhere else too; and it is what this repository does not do. The two closed by the very next transaction were worth a dollar.
+- **Two events are not a rate.** At this pace it would be about $2,300 a day, and one hour without either would have said $0. Record a day before believing any figure.
+- **The $77 is before the bid.** A searcher wins the place by what it pays the builder, and MEV-Share sends most of that back to the user (90% by default). If nobody else bids, a small bid wins; if several do, the winner keeps a few percent. Nobody was right behind these two, which may mean no one bid or that a bid was not taken: the recording cannot tell.
+- **Both went through pools whose fee moves**: a V3 style exchange that sets its fee from the market, block by block. So did the two closed by the very next transaction. The census now reads those fees for every recorded block; before, it took each pool to charge what it did when first met.
+- **Bundles are 95% of the stream** and are named by the bundle's hash, so they cannot be followed. 1,003 of them announced a swap: what they opened is not counted here.
+- **With amounts, the bot sizes the trade; without, the contract must.** Sent blind (no limit to the size) the contract took the $65 gap ($64.85 in another replay), but on the $9.74 one, a stable pool pushed 200 ticks, it used 11.5 million gas and reverted: its own sizing takes each pool as one curve. A bundle that reverts is not included and costs nothing, but it wins nothing either.
+
+Not built: sending. A bundle to `mev_sendBundle` with the user's hash first and `attempt` second, signed with a key that holds no funds, with the contract deployed on Ethereum. The local test of that trade is in `test/arb.mevshare.test.mjs`.
+
 ### Against the bots that win
 
 What can be measured from outside, on the same recordings. The winners' figures are medians over the arbitrages the census saw them make.
@@ -336,13 +382,13 @@ There is no yearly return to quote, because there is no capital at work: the poo
 These are estimates from a few hours of one quiet day, not a promise, and the middle row has never been tried: nothing has been sent to a real network. `npm run study` on your own recordings of working days, and then a live trial with small amounts, are the only things that turn them into facts.
 
 
-## Other ways to earn (researched, not built)
+## Other ways to earn
 
-The same contract and the same exact math can serve other work that harms no trader. Researched on 26 December 2026; **none of it is built or tried, and every figure per day is an estimate** drawn from published totals, since nobody publishes what a small operator makes. Expect $0 in the first weeks of any of them.
+The same contract and the same exact math can serve other work that harms no trader. Researched on 26 December 2026. The first has since been [listened to and measured](#mev-share-measured), with nothing sent; **the rest is not built or tried, and every figure per day is an estimate** drawn from published totals, since nobody publishes what a small operator makes. Expect $0 in the first weeks of any of them.
 
 | | What | Why it suits this bot | Estimate for a small operator | First step |
 | --- | --- | --- | --- | --- |
-| 1 | **Backruns with a refund to the user**, on Ethereum: MEV-Share (open), then MEV Blocker and Blink (with a key) | Users who choose a private RPC let searchers bid to trade *behind* them, and most of the bid goes back to the user. It is the legitimate way to hear of a trade before its block. The stream answered without a key: 626 events in a minute, 72 with a swap | $0 to $60 a day. About $18,000 a day is left for all searchers together after bids | Listen to the stream and count what the bot could have closed |
+| 1 | **Backruns with a refund to the user**, on Ethereum: MEV-Share (open), then MEV Blocker and Blink (with a key) | Users who choose a private RPC let searchers bid to trade *behind* them, and most of the bid goes back to the user. It is the legitimate way to hear of a trade before its block. The stream answered without a key: 626 events in a minute, 72 with a swap | $0 to $60 a day. About $18,000 a day is left for all searchers together after bids | Done: `npm run mevshare`. Next, send bundles with the user's transaction first |
 | 2 | **Liquidations** through auctions (Chainlink SVR, Atlas) and small lending markets (Morpho) | Decided by the bid and the selling route, not by speed | $0 most days, $50 to $1,000 on a day the market falls | A bond of 0.1 ETH, and a dry run on recorded liquidations |
 | 3 | **This same arbitrage on rollups with a public sequencer feed** (Robinhood Chain, Arbitrum, Base) | The feed shows trades as the sequencer orders them, a block before public nodes do | $0 to $50 a day, with a server near the sequencer ($100 to $400 a month) | `npm run study` on a week of Robinhood Chain |
 | 4 | **Filling UniswapX orders** without inventory | After the exclusive window anybody may fill; the contract can take the liquidity from the pools inside the fill | $0 to $30 a day | Read the open orders and simulate fills |
@@ -394,7 +440,8 @@ Sandwich in block 141570182, ZEC -> 0xa2bcde57c51225f0ce909cf9b962442d091d7777
 - PulseChain and other chains without the Cancun opcodes the contract uses.
 - Cycles of more than three pools, or across chains.
 - Tokens that tax transfers, and pools that change their fee within the block of a trade: the rehearsal rejects them, the bot does not predict them.
-- Anything with pending transactions. Most arbitrage money is taken by bots that watch trades before they are confirmed and place their own right behind them. That is the same machinery as a sandwich, which this repository used to be, and it is left out on purpose.
+- Anything with transactions read from the public mempool. Most arbitrage money is taken by bots that watch trades before they are confirmed and place their own around them. That is the machinery of a sandwich, which this repository used to be, and it is left out on purpose.
+- Sending to MEV-Share. The stream of transactions whose senders asked to be backrun, and refunded, is listened to and measured ([MEV-Share, measured](#mev-share-measured)); no bundle is built or sent.
 
 ## License
 

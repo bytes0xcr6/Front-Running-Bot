@@ -25,10 +25,13 @@ export function pace(o) {
  * @param chain     the chain's settings (chains.mjs)
  * @param positions Map "block:logIndex" -> [transaction index, transaction hash]: where each
  *                  recorded event sits in its block (the recording does not keep it)
+ * @param fees      Map block -> [[address, fee]]: what the pools whose fee moves charged at the
+ *                  end of each block (capture.mjs, feeHistory). Without it every pool is taken
+ *                  to charge what it did when the recording first met it.
  * @returns { gaps, transactions, counts, engine }: every gap with who opened and closed it,
  *          how (`how`) and how fast (`pace`); and what the closing arbitrages made
  */
-export function census(capture, chain, positions, { minNetUsd = 0.005 } = {}) {
+export function census(capture, chain, positions, { minNetUsd = 0.005, fees = null } = {}) {
   const book = new Book({ v4: chain.v4?.manager, infinity: chain.infinity?.manager });
   const engine = new Engine(book, chain, { minNetUsd });
   engine.gasPrice = BigInt(capture.gasPrice);
@@ -92,6 +95,9 @@ export function census(capture, chain, positions, { minNetUsd = 0.005 } = {}) {
     pools: o.cycle.map(({ pool }) => pool.address),
     kinds: o.cycle.map(({ pool }) => (pool.v3 ? "v3" : "v2")).join("+"),
     base: chain.bases[o.base].symbol,
+    baseToken: o.base,
+    ways: o.cycle.map(({ zeroForOne }) => zeroForOne), // which way through each pool
+    amountIn: String(o.amountIn ?? 0n), // the size the bot works out, in the base token
     netUsd: +o.netUsd.toFixed(4),
     peakUsd: +o.peakUsd.toFixed(4),
     openedBlock: o.openedBlock,
@@ -99,9 +105,24 @@ export function census(capture, chain, positions, { minNetUsd = 0.005 } = {}) {
     openedBy: o.openedBy,
   });
 
+  // A fee that moves is known at the end of each block, not in the middle of one. It rises when
+  // the price has just been pushed, which is when a gap opens: inside a block, a pool is taken
+  // to charge the higher of what it charged before the block and after it.
+  const feeNow = new Map((fees?.get(capture.blocks[0]?.[0] - 1) ?? []).map(([address, fee]) => [address, fee]));
+  const charge = (address, fee) => {
+    const pool = book.pools.get(address);
+    if (pool?.token0 && fee !== undefined && pool.fee !== fee) book.setFee(pool, fee);
+  };
+
   let txCount = 0;
   let swapCount = 0;
   for (const [number, logs] of capture.blocks) {
+    const after = new Map(fees?.get(number) ?? []);
+    const during = (address) => {
+      const [was, will] = [feeNow.get(address), after.get(address)];
+      return was === undefined || (will !== undefined && will > was) ? will : was;
+    };
+    for (const address of after.keys()) charge(address, during(address));
     // Group the block's events by transaction, in the order they happened.
     const groups = new Map();
     for (const log of [...logs].sort((a, b) => a[3] - b[3])) {
@@ -127,6 +148,7 @@ export function census(capture, chain, positions, { minNetUsd = 0.005 } = {}) {
         // What a pool with a hook does to a trade is only known by rehearsing it, and a replay
         // cannot: such pools are left out, or the gaps nobody can take would be counted as open.
         if (pool?.hooked) pool.banned = true;
+        charge(address, during(address));
         if (pool && usable(pool)) changed.add(pool);
       }
       swapCount += swaps.length;
@@ -162,6 +184,7 @@ export function census(capture, chain, positions, { minNetUsd = 0.005 } = {}) {
           key: candidate.key,
           cycle: candidate.cycle,
           base: candidate.base,
+          amountIn: candidate.amountIn,
           netUsd: candidate.netUsd,
           peakUsd: candidate.netUsd,
           openedBlock: number,
@@ -174,6 +197,11 @@ export function census(capture, chain, positions, { minNetUsd = 0.005 } = {}) {
           byPool.get(pool).add(gap);
         }
       }
+    }
+    // The block is over: from here on each pool charges what it charged at its end.
+    for (const [address, fee] of after) {
+      feeNow.set(address, fee);
+      charge(address, fee);
     }
   }
   const stillOpen = [...open.values()].map((o) => ({ ...summary(o), pace: "still open at the end", how: "nobody" }));

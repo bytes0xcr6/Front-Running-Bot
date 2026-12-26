@@ -559,6 +559,27 @@ export async function loadTicks(rpc, pools, multicall = MULTICALL) {
 const FEE = "0xddca3f43"; // fee()
 
 /**
+ * What `fee()` answered for each of these pools at the end of a past block:
+ * Map address -> fee (pools that did not answer are left out). The node must
+ * still hold that block.
+ */
+export async function feesAt(rpc, addresses, block, multicall = MULTICALL) {
+  const fees = new Map();
+  for (let from = 0; from < addresses.length; from += 150) {
+    const batch = addresses.slice(from, from + 150);
+    const calls = batch.map((target) => ({ target, allowFailure: true, callData: FEE }));
+    const data = encodeFunctionData({ abi: multicallAbi, functionName: "aggregate3", args: [calls] });
+    const raw = await rpc("eth_call", [{ to: multicall, data }, "0x" + block.toString(16)]);
+    const results = decodeFunctionResult({ abi: multicallAbi, functionName: "aggregate3", data: raw });
+    batch.forEach((address, i) => {
+      const fee = results[i].success ? word(results[i].returnData, 0) : null;
+      if (fee !== null) fees.set(address, fee);
+    });
+  }
+  return fees;
+}
+
+/**
  * Reads the current fee of these V3 style pools. On Uniswap V3 a pool's fee
  * never changes, but on others (Aerodrome Slipstream) it moves with the
  * market, from one block to the next. Returns [pool, fee, feeBack] for each

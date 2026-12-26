@@ -68,15 +68,26 @@ async function launch(args, url, patient) {
   throw new Error("anvil did not start: " + (complaint.trim().split("\n").slice(0, 4).join(" ") || "no answer"));
 }
 
-/** Starts anvil and returns helpers bound to it. Call stop() when done. */
-export async function startChain({ forkUrl, forkBlock } = {}) {
+/**
+ * Starts anvil and returns helpers bound to it. Call stop() when done.
+ * With `forkUrl` it is a copy of a real chain, as of `forkBlock` or as it is
+ * now. With `fifo`, transactions waiting for a block go in as they arrived,
+ * not by what they pay. `patience` is how long to wait for an answer (ms).
+ * A copy calls itself chain 31337 unless `chainId` says otherwise: signatures
+ * made for the real chain (permits) are only good on a copy that keeps its id.
+ * A `gentle` copy asks the node behind it no faster than a public node allows,
+ * and is stopped in a way that lets anvil keep what it has fetched for the next copy.
+ */
+export async function startChain({ forkUrl, forkBlock, fifo, gentle, chainId = 31337, patience = 30_000 } = {}) {
   const port = nextPort++;
   const args = ["--port", String(port), "--silent", "--block-base-fee-per-gas", "0", "--gas-price", "1000000000"];
   // Algebra's first version is published unoptimised, larger than a chain allows a contract to be.
   if (!forkUrl) args.push("--code-size-limit", "70000");
   // Ask the node as fast as it answers, and try again (waiting longer each time) when it says "too many requests".
-  if (forkUrl) args.push("--fork-url", forkUrl, "--chain-id", "31337", "--no-rate-limit", "--retries", "8", "--fork-retry-backoff", "400", "--timeout", "20000");
+  if (forkUrl) args.push("--fork-url", forkUrl, "--chain-id", String(chainId), "--retries", "8", "--fork-retry-backoff", "400", "--timeout", "20000");
+  if (forkUrl) args.push(...(gentle ? ["--compute-units-per-second", "250"] : ["--no-rate-limit"]));
   if (forkBlock) args.push("--fork-block-number", String(forkBlock));
+  if (fifo) args.push("--order", "fifo");
   const url = `http://127.0.0.1:${port}`;
   let child;
   // A public node may refuse the first requests of a copy (rate limits): try a few times.
@@ -88,9 +99,10 @@ export async function startChain({ forkUrl, forkBlock } = {}) {
       await new Promise((r) => setTimeout(r, 1500 * attempt));
     }
   }
-  const transport = http(url, { timeout: 30_000 });
-  const client = createPublicClient({ chain: foundry, transport, pollingInterval: 20 });
-  const wallets = KEYS.map((key) => createWalletClient({ account: privateKeyToAccount(key), chain: foundry, transport }));
+  const transport = http(url, { timeout: patience });
+  const chain = { ...foundry, id: chainId };
+  const client = createPublicClient({ chain, transport, pollingInterval: 20 });
+  const wallets = KEYS.map((key) => createWalletClient({ account: privateKeyToAccount(key), chain, transport }));
   const rpc = (method, params = []) => client.request({ method, params });
   if (forkUrl) {
     // The test keys are public, so on real chains their accounts are emptied by bots and may
@@ -137,7 +149,7 @@ export async function startChain({ forkUrl, forkBlock } = {}) {
     write,
     deploy,
     read,
-    stop: () => child.kill("SIGKILL"),
+    stop: () => child.kill(gentle ? "SIGINT" : "SIGKILL"),
   };
 }
 

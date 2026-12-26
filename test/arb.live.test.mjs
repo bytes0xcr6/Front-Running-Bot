@@ -98,7 +98,9 @@ function run(extra = {}) {
 test("live: finds a gap a trader opens, sends the trade and the owner is paid", async () => {
   const owner = chain.addresses[OWNER];
   const model = join(folder, "first-model.json");
-  const runner = run({ ARB_MODEL: model });
+  // While it has learned nothing, the share it offers is drawn by lot, and with a large one it
+  // may rightly leave a trade alone. What it offers is not what is tested here: 30%, always.
+  const runner = run({ ARB_MODEL: model, TIP_SHARE: "0.3" });
   try {
     await runner.until(/LIVE: 2 pools known/);
     await runner.until(/connected/);
