@@ -131,7 +131,11 @@ export class Engine {
             const gasUsd = this.gasUsd(cycle);
             if (profitUsd !== null && gasUsd !== null) {
               const netUsd = profitUsd - gasUsd;
-              if (!(netUsd < this.minNetUsd)) found.push({ key, cycle, base, ...trade, profitUsd, gasUsd, netUsd });
+              if (!(netUsd < this.minNetUsd)) {
+                found.push({ key, cycle, base, ...trade, profitUsd, gasUsd, netUsd });
+                // A paying trade that stops at the edge of what is known of a pool: read further out.
+                if (trade.capped) for (const { pool } of cycle) if (pool.ticks && pool.wantsTicks) pool.wantsWider = true;
+              }
             }
           }
         }

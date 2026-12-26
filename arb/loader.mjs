@@ -252,6 +252,7 @@ const TICK_BITMAP = "0x5339c296"; // tickBitmap(int16)
 const TICKS = "0xf30dba93"; // ticks(int24): liquidityGross, liquidityNet, ...
 const REACH_TICKS = 300; // how far each side of the price to read: 300 ticks are about 3% in price
 const MIN_REACH = 3; // and never fewer than this many tick spacings
+export const MAX_WIDEN = 8; // a pool that a paying trade pushes past the window is read up to this many times further
 const TICK_CALLS = 150; // calls per request, to stay under the reply size public nodes allow
 
 const int = (value) => BigInt.asUintN(256, BigInt(value)).toString(16).padStart(64, "0");
@@ -299,7 +300,7 @@ export async function loadTicks(rpc, pools, multicall = MULTICALL) {
   const windows = pools.map((pool) => {
     // The pool keeps one bit per interval, in words of 256: read the words that cover the reach.
     const centre = Math.floor(pool.tick / pool.spacing);
-    const reach = Math.max(MIN_REACH, Math.ceil(REACH_TICKS / pool.spacing));
+    const reach = Math.max(MIN_REACH, Math.ceil((REACH_TICKS * (pool.widen ?? 1)) / pool.spacing));
     const [first, last] = [centre - reach, centre + reach + 1];
     const from = Math.floor(first / 256);
     const to = Math.floor(last / 256);

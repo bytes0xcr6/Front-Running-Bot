@@ -14,6 +14,7 @@ const blank = () => ({
   reserve0: undefined, reserve1: undefined, float0: undefined, float1: undefined, syncIndex: undefined,
   sqrtPrice: undefined, tick: undefined, liquidity: undefined, asOfBlock: undefined, asOfIndex: undefined,
   ticks: undefined, wantsTicks: undefined, noTicks: undefined, ticksAskedAt: undefined, positionsBlock: undefined,
+  widen: undefined, wantsWider: undefined,
   feeMoves: undefined, feeReadAt: undefined, proven: false,
   v4: undefined, manager: undefined, hooks: undefined, keyFee: undefined, feeBack: undefined, native: undefined, hooked: undefined, stateSlot: undefined,
   keep: undefined, keepOfFee: undefined, room0: undefined, room1: undefined, roomSqrtPrice: undefined, roomLiquidity: undefined, roomTick: undefined,

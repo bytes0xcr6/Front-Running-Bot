@@ -2,7 +2,7 @@
 // and it answers with the trades it rehearsed successfully on the node.
 import { Book, usable } from "./book.mjs";
 import { Engine } from "./engine.mjs";
-import { describePools, loadTicks, readFees } from "./loader.mjs";
+import { describePools, loadTicks, MAX_WIDEN, readFees } from "./loader.mjs";
 import { rehearse } from "./executor.mjs";
 
 const STRIKES_TO_BAN = 3;
@@ -57,7 +57,8 @@ export class Bot {
     for (const pool of await this.learn([...this.book.unknown])) changed.add(pool);
     this.#unbench();
     let candidates = this.engine.evaluate(changed);
-    if (await this.#loadTicks()) candidates = this.engine.evaluate(changed);
+    // Each load can show that the trade goes further still: a few rounds, then trade what is known.
+    for (let round = 0; round < 3 && (await this.#loadTicks()); round++) candidates = this.engine.evaluate(changed);
     this.#followFees(changed);
     // Rehearse right away, and meanwhile make sure of the fees the trades were worked out
     // with. Almost always they are right; when one is not, work out the trades again.
@@ -133,10 +134,18 @@ export class Bot {
     const pools = [];
     for (const pool of this.engine.thirsty) {
       pool.wantsTicks = false;
-      if (pool.noTicks || now - (pool.ticksAskedAt ?? 0) < TICKS_PAUSE_MS) continue;
-      // If the price is still near where we loaded, the trade was simply too big: nothing new to read.
-      const moved = pool.ticks ? Math.abs(Math.floor(pool.tick / pool.spacing) - pool.ticks.centre) : Infinity;
-      if (moved <= pool.ticks?.reach / 2) continue;
+      if (pool.noTicks) continue;
+      if (pool.wantsWider) {
+        // A paying trade stopped at the edge of the window: read twice as far, at once.
+        pool.wantsWider = false;
+        if ((pool.widen ?? 1) >= MAX_WIDEN) continue;
+        pool.widen = (pool.widen ?? 1) * 2;
+      } else {
+        if (now - (pool.ticksAskedAt ?? 0) < TICKS_PAUSE_MS) continue;
+        // If the price is still near where we loaded, the trade was simply too big: nothing new to read.
+        const moved = pool.ticks ? Math.abs(Math.floor(pool.tick / pool.spacing) - pool.ticks.centre) : Infinity;
+        if (moved <= pool.ticks?.reach / 2) continue;
+      }
       if (pools.length < TICKS_PER_BLOCK) pools.push(pool);
     }
     this.engine.thirsty.clear();

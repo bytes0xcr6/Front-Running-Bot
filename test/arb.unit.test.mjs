@@ -184,6 +184,21 @@ describe("how much to trade", () => {
     assert.ok(trade.profit > 0n);
     assert.equal(simulate(cycle, trade.amountIn * 2n), null, "twice as much would leave the interval");
   });
+
+  test("says when a trade stopped at the edge of what is known and was still gaining", () => {
+    const b = new Book();
+    const pair = b.add(address(1), v2Meta(W, X, 1000n * E18, 1_100_000n * E18));
+    b.add(address(2), v3Meta(W, X, 69080, 10n ** 21n));
+    const capped = cyclesThrough(b, pair, W).map(bestTrade).find(Boolean);
+    assert.equal(capped.capped, true, "with more of the pool's ticks the trade would be bigger");
+    // A pool deep enough to close the gap inside its interval: the trade is whole.
+    const deep = new Book();
+    const other = deep.add(address(1), v2Meta(W, X, 1000n * E18, 1_020_000n * E18));
+    deep.add(address(2), v3Meta(W, X, 69080, 10n ** 26n));
+    const whole = cyclesThrough(deep, other, W).map(bestTrade).find(Boolean);
+    assert.ok(whole.profit > 0n);
+    assert.equal(whole.capped, undefined);
+  });
 });
 
 describe("the book of pools", () => {

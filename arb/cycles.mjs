@@ -195,6 +195,8 @@ export function simulate(cycle, amountIn) {
  * Starts from the estimate. If a pool cannot take that much (we only know a
  * V3 pool up to a point), shrinks the trade until it fits. If the trade can
  * cross ticks, where the estimate stops being exact, searches around it.
+ * `capped` says the trade stopped where our knowledge of a pool ends and was
+ * still gaining: with more of that pool's ticks it would be bigger.
  */
 export function bestTrade(cycle) {
   const estimate = bestInputEstimate(cycle);
@@ -236,5 +238,8 @@ export function bestTrade(cycle) {
       else high -= third;
     }
   }
-  return profit > 0n ? { amountIn, profit } : null;
+  if (profit <= 0n) return null;
+  // Right under the largest amount that fits: the top of the curve is further on.
+  const capped = tooBig !== null && (tooBig - amountIn) * 50n < tooBig;
+  return capped ? { amountIn, profit, capped } : { amountIn, profit };
 }
