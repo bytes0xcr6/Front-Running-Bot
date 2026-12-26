@@ -1,0 +1,206 @@
+// A throwaway local chain (anvil) with real Uniswap V2 and V3 contracts, for tests.
+import { spawn } from "node:child_process";
+import { readFileSync } from "node:fs";
+import { createRequire } from "node:module";
+import { createPublicClient, createWalletClient, encodeDeployData, http, parseAbi } from "viem";
+import { privateKeyToAccount } from "viem/accounts";
+import { foundry } from "viem/chains";
+import { build, foundryTool } from "../../scripts/build-contract.mjs";
+
+const require = createRequire(import.meta.url);
+
+// anvil's well-known test keys. They hold no real funds anywhere.
+export const KEYS = [
+  "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80",
+  "0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d",
+  "0x5de4111afa1a4b94908f83103eb1f1706367c2e68ca870fc3fb9a804cdab365a",
+  "0x7c852118294e51e653712a81e05800f419141751be58f605c371e15141b007a6",
+];
+
+const artifactOf = (path) => JSON.parse(readFileSync(require.resolve(path), "utf8"));
+const ours = (file, name) => artifactOf(`../../out/${file}.sol/${name}.json`);
+const own = (file, name = file) => {
+  const a = ours(file, name);
+  return { abi: a.abi, bytecode: a.bytecode.object };
+};
+
+export const ABI = {
+  token: parseAbi([
+    "function mint(address to, uint256 amount)",
+    "function transfer(address to, uint256 amount) returns (bool)",
+    "function balanceOf(address) view returns (uint256)",
+  ]),
+  pair: artifactOf("@uniswap/v2-core/build/UniswapV2Pair.json").abi,
+  v2Factory: artifactOf("@uniswap/v2-core/build/UniswapV2Factory.json").abi,
+  v3Factory: artifactOf("@uniswap/v3-core/artifacts/contracts/UniswapV3Factory.sol/UniswapV3Factory.json").abi,
+  pool: artifactOf("@uniswap/v3-core/artifacts/contracts/UniswapV3Pool.sol/UniswapV3Pool.json").abi,
+};
+
+let nextPort = 8600 + (process.pid % 300);
+
+/** Starts anvil and returns helpers bound to it. Call stop() when done. */
+export async function startChain({ forkUrl, forkBlock } = {}) {
+  const port = nextPort++;
+  const args = ["--port", String(port), "--silent", "--block-base-fee-per-gas", "0", "--gas-price", "1000000000"];
+  if (forkUrl) args.push("--fork-url", forkUrl, "--no-rate-limit", "--chain-id", "31337");
+  if (forkBlock) args.push("--fork-block-number", String(forkBlock));
+  const child = spawn(foundryTool("anvil"), args, { stdio: "ignore" });
+  const url = `http://127.0.0.1:${port}`;
+  const transport = http(url, { timeout: 30_000 });
+  const client = createPublicClient({ chain: foundry, transport, pollingInterval: 20 });
+  for (let i = 0; ; i++) {
+    try {
+      await client.getBlockNumber();
+      break;
+    } catch (error) {
+      if (i > 100) throw new Error("anvil did not start: " + error.message);
+      await new Promise((r) => setTimeout(r, 100));
+    }
+  }
+  const wallets = KEYS.map((key) => createWalletClient({ account: privateKeyToAccount(key), chain: foundry, transport }));
+  const rpc = (method, params = []) => client.request({ method, params });
+
+  /** Sends a transaction from wallet `from` and waits for it. Throws if it reverts. */
+  const send = async (from, request) => {
+    const hash = await wallets[from].sendTransaction({ gas: 12_000_000n, ...request });
+    const receipt = await client.waitForTransactionReceipt({ hash });
+    if (receipt.status !== "success") throw new Error("transaction reverted");
+    return receipt;
+  };
+  const write = (from, address, abi, functionName, args = []) =>
+    wallets[from].writeContract({ address, abi, functionName, args, gas: 12_000_000n }).then((hash) =>
+      client.waitForTransactionReceipt({ hash }).then((receipt) => {
+        if (receipt.status !== "success") throw new Error(functionName + " reverted");
+        return receipt;
+      }),
+    );
+  const deploy = async ({ abi, bytecode }, args = [], from = 0) => {
+    const receipt = await send(from, { data: encodeDeployData({ abi, bytecode, args }) });
+    return receipt.contractAddress.toLowerCase();
+  };
+  const read = (address, abi, functionName, args = []) => client.readContract({ address, abi, functionName, args });
+
+  return {
+    url,
+    client,
+    wallets,
+    addresses: wallets.map((w) => w.account.address.toLowerCase()),
+    rpc,
+    send,
+    write,
+    deploy,
+    read,
+    stop: () => child.kill("SIGKILL"),
+  };
+}
+
+/** Compiles the contracts once and returns the deployable pieces. */
+let compiled;
+export function contracts() {
+  if (!compiled) {
+    build();
+    const v2 = artifactOf("@uniswap/v2-core/build/UniswapV2Factory.json");
+    const v3 = artifactOf("@uniswap/v3-core/artifacts/contracts/UniswapV3Factory.sol/UniswapV3Factory.json");
+    compiled = {
+      executor: own("ArbExecutor"),
+      token: own("TestToken"),
+      noReturnToken: own("TestToken", "NoReturnToken"),
+      v3Helper: own("V3Helper"),
+      evilPool: own("EvilPool"),
+      multicall: own("Multicall"),
+      v2Factory: { abi: v2.abi, bytecode: v2.bytecode.startsWith("0x") ? v2.bytecode : "0x" + v2.bytecode },
+      v3Factory: { abi: v3.abi, bytecode: v3.bytecode },
+    };
+  }
+  return compiled;
+}
+
+const E18 = 10n ** 18n;
+export const units = (n) => BigInt(Math.round(n * 1e6)) * (E18 / 10n ** 6n);
+
+/** sqrt(amount1 / amount0) as the Q64.96 number a V3 pool is initialised with. */
+export function sqrtPriceX96(amount1, amount0) {
+  const ratio = (amount1 << 192n) / amount0;
+  let x = ratio;
+  let y = (x + 1n) / 2n;
+  while (y < x) {
+    x = y;
+    y = (x + ratio / x) / 2n;
+  }
+  return x;
+}
+
+/**
+ * A small market on a fresh chain. Returns helpers to create tokens, V2 pairs
+ * and V3 pools at chosen prices.
+ */
+export async function market(chain) {
+  const c = contracts();
+  const multicall = await chain.deploy(c.multicall);
+  const v2Factories = [await chain.deploy(c.v2Factory, [chain.addresses[0]]), await chain.deploy(c.v2Factory, [chain.addresses[0]])];
+  const v3Factory = await chain.deploy(c.v3Factory);
+  const helper = await chain.deploy(c.v3Helper);
+  const trader = chain.addresses[0];
+
+  const token = async (symbol, feeBps = 0) => chain.deploy(c.token, [symbol, BigInt(feeBps)]);
+
+  /** A V2 pair holding `amountA` of `a` and `amountB` of `b`, on factory 0 or 1. */
+  const v2Pair = async (a, b, amountA, amountB, factory = 0) => {
+    await chain.write(0, v2Factories[factory], ABI.v2Factory, "createPair", [a, b]);
+    const pair = (await chain.read(v2Factories[factory], ABI.v2Factory, "getPair", [a, b])).toLowerCase();
+    await chain.write(0, a, ABI.token, "mint", [pair, amountA]);
+    await chain.write(0, b, ABI.token, "mint", [pair, amountB]);
+    await chain.write(0, pair, ABI.pair, "mint", [trader]);
+    return pair;
+  };
+
+  /** Swaps `amountIn` of `tokenIn` on a V2 pair, like any trader would. */
+  const v2Swap = async (pair, tokenIn, amountIn) => {
+    const token0 = (await chain.read(pair, ABI.pair, "token0")).toLowerCase();
+    const [reserve0, reserve1] = await chain.read(pair, ABI.pair, "getReserves");
+    const zeroForOne = token0 === tokenIn;
+    const [reserveIn, reserveOut] = zeroForOne ? [reserve0, reserve1] : [reserve1, reserve0];
+    const out = (amountIn * 997n * reserveOut) / (reserveIn * 1000n + amountIn * 997n);
+    await chain.write(0, tokenIn, ABI.token, "mint", [pair, amountIn]);
+    await chain.write(0, pair, ABI.pair, "swap", [zeroForOne ? 0n : out, zeroForOne ? out : 0n, trader, "0x"]);
+  };
+
+  /** A V3 pool priced at amountB of `b` per amountA of `a`, with liquidity around that price. */
+  const v3Pool = async (a, b, amountA, amountB, fee = 3000, liquidity = units(50_000), width = 6000) => {
+    await chain.write(0, v3Factory, ABI.v3Factory, "createPool", [a, b, fee]);
+    const pool = (await chain.read(v3Factory, ABI.v3Factory, "getPool", [a, b, fee])).toLowerCase();
+    const aIs0 = BigInt(a) < BigInt(b);
+    const price = aIs0 ? sqrtPriceX96(amountB, amountA) : sqrtPriceX96(amountA, amountB);
+    await chain.write(0, pool, ABI.pool, "initialize", [price]);
+    const [, tick] = await chain.read(pool, ABI.pool, "slot0");
+    const spacing = await chain.read(pool, ABI.pool, "tickSpacing");
+    const middle = Math.round(tick / spacing) * spacing;
+    for (const t of [a, b]) await chain.write(0, t, ABI.token, "mint", [helper, units(1e12)]);
+    await chain.write(0, helper, c.v3Helper.abi, "mint", [pool, middle - width, middle + width, liquidity]);
+    return pool;
+  };
+
+  /** Swaps on a V3 pool, paying from the helper's balance. */
+  const v3Swap = async (pool, tokenIn, amountIn) => {
+    const token0 = (await chain.read(pool, ABI.pool, "token0")).toLowerCase();
+    await chain.write(0, tokenIn, ABI.token, "mint", [helper, amountIn]);
+    await chain.write(0, helper, c.v3Helper.abi, "swap", [pool, token0 === tokenIn, amountIn]);
+  };
+
+  /** Deploys the executor: wallet 1 owns it, wallet 2 operates it. */
+  const executor = () => chain.deploy(c.executor, [chain.addresses[1], chain.addresses[2]]);
+
+  return { multicall, v2Factories, v3Factory, helper, token, v2Pair, v2Swap, v3Pool, v3Swap, executor, contracts: c };
+}
+
+/** All pool events of the chain so far, grouped by block, oldest first. */
+export async function logsByBlock(chain, topics, fromBlock = 0) {
+  const logs = await chain.rpc("eth_getLogs", [{ fromBlock: "0x" + fromBlock.toString(16), toBlock: "latest", topics: [topics] }]);
+  const blocks = new Map();
+  for (const log of logs) {
+    const number = Number(log.blockNumber);
+    if (!blocks.has(number)) blocks.set(number, []);
+    blocks.get(number).push(log);
+  }
+  return [...blocks.entries()].sort((a, b) => a[0] - b[0]).map(([, l]) => l);
+}

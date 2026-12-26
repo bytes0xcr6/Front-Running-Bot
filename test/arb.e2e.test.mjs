@@ -1,0 +1,323 @@
+// End to end, on a local chain with the real Uniswap V2 and V3 contracts:
+// the bot reads events, finds the trade, rehearses it and sends it, and the
+// money that arrives is exactly what it predicted.
+import assert from "node:assert/strict";
+import { after, before, describe, test } from "node:test";
+import { encodeFunctionData, parseAbi } from "viem";
+import { Bot } from "../arb/bot.mjs";
+import { ALL_TOPICS } from "../arb/events.mjs";
+import { artifact, executeData, rehearse } from "../arb/executor.mjs";
+import { ABI, logsByBlock, market, startChain, units } from "./helpers/chain.mjs";
+
+const OWNER = 1; // wallet that receives the profit
+const OPERATOR = 2; // wallet the bot signs with
+const STRANGER = 3;
+
+let chain, m, W, executor;
+
+before(async () => {
+  chain = await startChain();
+  m = await market(chain);
+  W = await m.token("WETH");
+  executor = await m.executor();
+});
+after(() => chain?.stop());
+
+const balance = (token, holder) => chain.read(token, ABI.token, "balanceOf", [holder]);
+const blockNumber = async () => Number(await chain.client.getBlockNumber());
+
+/** A bot that has read every event since `fromBlock`. Returns it and what it confirmed last. */
+async function scan(fromBlock, { bases, minNetUsd = 0.01 } = {}) {
+  const settings = { native: W, nativeUsdHint: 2000, bases: bases ?? { [W]: { symbol: "WETH", decimals: 18, stable: false } } };
+  const account = { executor, from: chain.addresses[OPERATOR], pretend: false };
+  const bot = new Bot(chain.rpc, settings, account, { multicall: m.multicall, minNetUsd });
+  bot.engine.gasPrice = 1_000_000_000n;
+  let confirmed = [];
+  for (const logs of await logsByBlock(chain, ALL_TOPICS, fromBlock)) {
+    const found = await bot.onLogs(logs);
+    if (found.length) confirmed = found;
+  }
+  return { bot, confirmed };
+}
+
+/** Sends the trade from the operator and returns what the owner gained. */
+async function execute(trade, token = W) {
+  const owner = chain.addresses[OWNER];
+  const had = await balance(token, owner);
+  const receipt = await chain.send(OPERATOR, { to: executor, data: executeData(trade.cycle, trade.amountIn, 0n) });
+  return { gained: (await balance(token, owner)) - had, receipt };
+}
+
+async function assertExact(trade, token = W) {
+  assert.equal(trade.profit, trade.predicted, "the node's rehearsal matches the bot's own math");
+  const { gained } = await execute(trade, token);
+  assert.equal(gained, trade.profit, "the owner receives exactly the rehearsed profit");
+  assert.equal(await balance(token, executor), 0n, "the contract keeps nothing");
+  for (const { pool } of trade.cycle) {
+    for (const t of [pool.token0, pool.token1]) assert.equal(await balance(t, executor), 0n);
+  }
+}
+
+describe("finds and executes arbitrage", () => {
+  test("between two V2 pairs", async () => {
+    const start = await blockNumber();
+    const X = await m.token("X");
+    const cheap = await m.v2Pair(W, X, units(100), units(100_000), 0);
+    const dear = await m.v2Pair(W, X, units(100), units(105_000), 1);
+    await m.v2Swap(cheap, W, units(0.01));
+    await m.v2Swap(dear, W, units(0.01));
+
+    const { confirmed } = await scan(start);
+    assert.equal(confirmed.length, 1);
+    assert.equal(confirmed[0].cycle.length, 2);
+    assert.ok(confirmed[0].profit > units(0.02), "a 5% gap on 100 WETH of depth leaves more than 0.02 WETH");
+    await assertExact(confirmed[0]);
+
+    // The trade moved both prices together: nothing is left to take.
+    const again = await scan(start);
+    assert.equal(again.confirmed.length, 0);
+    await assert.rejects(execute(confirmed[0]), "repeating the same trade reverts");
+  });
+
+  test("V3 pool first (it lends the tokens), V2 pair second", async () => {
+    const start = await blockNumber();
+    const X = await m.token("X");
+    const pair = await m.v2Pair(W, X, units(100), units(100_000), 0);
+    await m.v2Swap(pair, W, units(0.01));
+    const pool = await m.v3Pool(W, X, units(1), units(950));
+    await m.v3Swap(pool, W, units(0.001));
+
+    const { confirmed } = await scan(start);
+    assert.equal(confirmed.length, 1);
+    assert.equal(confirmed[0].cycle[0].pool.address, pair, "buys X where it is cheap in WETH terms");
+    await assertExact(confirmed[0]);
+  });
+
+  test("V2 pair first, V3 pool second", async () => {
+    const start = await blockNumber();
+    const X = await m.token("X");
+    const pair = await m.v2Pair(W, X, units(100), units(100_000), 0);
+    await m.v2Swap(pair, W, units(0.01));
+    const pool = await m.v3Pool(W, X, units(1), units(1050));
+    await m.v3Swap(pool, W, units(0.001));
+
+    const { confirmed } = await scan(start);
+    assert.equal(confirmed.length, 1);
+    assert.equal(confirmed[0].cycle[0].pool.address, pool);
+    assert.ok(confirmed[0].cycle[0].pool.v3);
+    await assertExact(confirmed[0]);
+  });
+
+  test("between two V3 pools with different fees", async () => {
+    const start = await blockNumber();
+    const X = await m.token("X");
+    const a = await m.v3Pool(W, X, units(1), units(1000), 500);
+    const b = await m.v3Pool(W, X, units(1), units(1040), 3000);
+    await m.v3Swap(a, W, units(0.001));
+    await m.v3Swap(b, W, units(0.001));
+
+    const { confirmed } = await scan(start);
+    assert.equal(confirmed.length, 1);
+    await assertExact(confirmed[0]);
+  });
+
+  test("around a triangle of three pools", async () => {
+    const start = await blockNumber();
+    const X = await m.token("X");
+    const Y = await m.token("Y");
+    const wx = await m.v2Pair(W, X, units(100), units(100_000), 0);
+    const xy = await m.v2Pair(X, Y, units(100_000), units(220_000), 0); // 2.2 Y per X: X is dear here
+    const yw = await m.v3Pool(Y, W, units(2000), units(1)); // 2000 Y per WETH
+    await m.v2Swap(wx, W, units(0.01));
+    await m.v2Swap(xy, X, units(1));
+    await m.v3Swap(yw, W, units(0.001));
+
+    const { confirmed } = await scan(start);
+    assert.equal(confirmed.length, 1);
+    assert.equal(confirmed[0].cycle.length, 3);
+    await assertExact(confirmed[0]);
+  });
+
+  test("starting from a stablecoin whose transfer returns nothing (like USDT)", async () => {
+    const start = await blockNumber();
+    const usdt = await chain.deploy(m.contracts.noReturnToken);
+    const X = await m.token("X");
+    const cheap = await m.v2Pair(usdt, X, 200_000n * 10n ** 6n, units(100_000), 0);
+    const dear = await m.v2Pair(usdt, X, 210_000n * 10n ** 6n, units(100_000), 1);
+    for (const pair of [cheap, dear]) await m.v2Swap(pair, usdt, 10n ** 6n);
+
+    const { confirmed } = await scan(start, { bases: { [usdt]: { symbol: "USDT", decimals: 6, stable: true } } });
+    assert.equal(confirmed.length, 1);
+    assert.ok(confirmed[0].netUsd > 40, "a 5% gap on a 200k pool leaves about 47 USDT");
+    await assertExact(confirmed[0], usdt);
+  });
+
+  test("never loses on a token that charges a transfer fee", async () => {
+    const start = await blockNumber();
+    const taxed = await m.token("TAX", 300); // burns 3% of every transfer
+    const cheap = await m.v2Pair(W, taxed, units(100), units(100_000), 0);
+    const dear = await m.v2Pair(W, taxed, units(100), units(104_000), 1);
+    await m.v2Swap(cheap, W, units(0.01));
+    await m.v2Swap(dear, W, units(0.01));
+
+    const owner = chain.addresses[OWNER];
+    const had = await balance(W, owner);
+    const { bot, confirmed } = await scan(start);
+    // The bot's arithmetic sees a 4% gap, but two taxed transfers eat 6%.
+    assert.equal(bot.stats.candidates, 1);
+    assert.equal(confirmed.length, 0, "the rehearsal on the node rejects it");
+    assert.equal(bot.stats.failed, 1);
+    assert.equal(await balance(W, owner), had);
+  });
+});
+
+describe("keeps the money safe", () => {
+  let X, pair, hopBuy;
+  const callback = (amount) =>
+    encodeFunctionData({
+      abi: parseAbi(["function uniswapV3SwapCallback(int256, int256, bytes)"]),
+      args: [amount, 0n, "0x"],
+    });
+
+  before(async () => {
+    X = await m.token("X");
+    pair = await m.v2Pair(W, X, units(100), units(100_000), 0);
+    const token0 = (await chain.read(pair, ABI.pair, "token0")).toLowerCase();
+    const token1 = token0 === W ? X : W;
+    hopBuy = { pool: { address: pair, token0, token1, v3: false, fee: 3000n }, zeroForOne: token0 === W };
+  });
+
+  const evil = async (attack) => {
+    const address = await chain.deploy(m.contracts.evilPool, [BigInt(attack), W]);
+    await chain.write(0, W, ABI.token, "mint", [address, units(50)]);
+    return [hopBuy, { pool: { address, token0: X, token1: W, v3: true, fee: 0n }, zeroForOne: true }];
+  };
+  const tryAs = (wallet, cycle) =>
+    rehearse(chain.rpc, { executor, from: chain.addresses[wallet], pretend: false }, cycle, units(1), { withGas: false });
+
+  test("only the operator or the owner can trade", async () => {
+    const twin = await m.v2Pair(W, X, units(100), units(100_000), 1); // same price: nothing to gain
+    const token0 = (await chain.read(twin, ABI.pair, "token0")).toLowerCase();
+    const hopSell = { pool: { ...hopBuy.pool, address: twin, token0, token1: token0 === W ? X : W }, zeroForOne: token0 === X };
+    const cycle = [hopBuy, hopSell];
+    assert.equal((await tryAs(STRANGER, cycle)).error, "NotOperator");
+    assert.equal((await tryAs(OPERATOR, cycle)).error, "Unprofitable", "equal prices only pay fees");
+    assert.equal((await tryAs(OWNER, cycle)).error, "Unprofitable");
+    await assert.rejects(chain.send(OPERATOR, { to: executor, data: executeData(cycle, units(1), 0n) }));
+  });
+
+  test("nobody can call the pool callback from outside a trade", async () => {
+    await chain.write(0, W, ABI.token, "mint", [executor, units(1)]); // something worth stealing
+    await assert.rejects(chain.send(STRANGER, { to: executor, data: callback(units(1)) }));
+    await assert.rejects(chain.send(OPERATOR, { to: executor, data: callback(units(1)) }));
+    assert.equal(await balance(W, executor), units(1));
+    await assert.rejects(chain.write(STRANGER, executor, artifact.abi, "rescue", [W]));
+    await chain.write(OWNER, executor, artifact.abi, "rescue", [W]);
+    assert.equal(await balance(W, executor), 0n);
+  });
+
+  const attacks = [
+    [1, "takes the input and pays nothing", "Unprofitable"],
+    [2, "asks to be paid twice", "UnexpectedCallback"],
+    [3, "asks for double the amount", "WrongPayment"],
+    [4, "calls back into execute()", "NotOperator"],
+    [5, "pays out without ever asking for its input", "UnexpectedCallback"],
+    [9, "takes only half of its input, to leave the rest stranded", "WrongPayment"],
+  ];
+  for (const [attack, what, refusal] of attacks) {
+    test(`a pool that ${what} gets nothing`, async () => {
+      const cycle = await evil(attack);
+      const owner = chain.addresses[OWNER];
+      const [ownerHad, pairHad] = [await balance(W, owner), await balance(X, pair)];
+      assert.equal((await tryAs(OPERATOR, cycle)).error, refusal);
+      await assert.rejects(chain.send(OPERATOR, { to: executor, data: executeData(cycle, units(1), 0n) }));
+      assert.equal(await balance(W, owner), ownerHad);
+      assert.equal(await balance(X, pair), pairHad, "the honest pair is untouched");
+      assert.equal(await balance(X, cycle[1].pool.address), 0n, "the attacker holds none of our tokens");
+      assert.equal(await balance(X, executor), 0n, "nothing is left behind in the contract");
+    });
+  }
+
+  describe("tokens that were left in the contract by mistake", () => {
+    const stray = units(7);
+    const fakePool = async (attack, wants) => {
+      const address = await chain.deploy(m.contracts.evilPool, [BigInt(attack), wants]);
+      return { address, token0: wants, token1: W, v3: true, fee: 0n };
+    };
+    before(() => chain.write(0, X, ABI.token, "mint", [executor, stray]));
+
+    test("cannot be taken by a first pool that swaps the path for its own", async () => {
+      const thief = await fakePool(6, X);
+      const honest = [{ pool: { ...thief, token0: W, token1: X }, zeroForOne: true }, { ...hopBuy, zeroForOne: !hopBuy.zeroForOne }];
+      // The path the thief would rather run: pay itself in X.
+      const { encodePath } = await import("../arb/executor.mjs");
+      await chain.write(0, thief.address, m.contracts.evilPool.abi, "setOtherPath", [
+        encodePath([{ pool: thief, zeroForOne: true }, { pool: thief, zeroForOne: true }]),
+      ]);
+      assert.equal((await tryAs(OPERATOR, honest)).error, "BadPath");
+      await assert.rejects(chain.send(OPERATOR, { to: executor, data: executeData(honest, units(1), 0n) }));
+      assert.equal(await balance(X, executor), stray);
+    });
+
+    test("cannot be taken with a stolen operator key", async () => {
+      const accomplice = await fakePool(8, W);
+      const thief = await fakePool(7, X);
+      const cycle = [{ pool: accomplice, zeroForOne: false }, { pool: thief, zeroForOne: true }];
+      assert.equal((await tryAs(OPERATOR, cycle)).error, "WrongPayment");
+      await assert.rejects(chain.send(OPERATOR, { to: executor, data: executeData(cycle, units(1), 0n) }));
+      assert.equal(await balance(X, executor), stray);
+      assert.equal(await balance(X, thief.address), 0n);
+    });
+
+    test("go back to the owner with rescue(), native coin included", async () => {
+      const owner = chain.addresses[OWNER];
+      const had = await balance(X, owner);
+      await chain.write(OWNER, executor, artifact.abi, "rescue", [X]);
+      assert.equal((await balance(X, owner)) - had, stray);
+
+      await chain.rpc("anvil_setBalance", [executor, "0xde0b6b3a7640000"]);
+      const coins = await chain.client.getBalance({ address: owner });
+      const receipt = await chain.write(OWNER, executor, artifact.abi, "rescue", ["0x0000000000000000000000000000000000000000"]);
+      const spent = receipt.gasUsed * receipt.effectiveGasPrice;
+      assert.equal((await chain.client.getBalance({ address: owner })) - coins + spent, 10n ** 18n);
+    });
+  });
+
+  test("a V3 pool that runs out of liquidity mid-trade makes the trade revert", async () => {
+    const Z = await m.token("Z");
+    const zPair = await m.v2Pair(W, Z, units(100), units(100_000), 0);
+    const thin = await m.v3Pool(W, Z, units(1), units(900), 3000, units(50), 60); // very little liquidity, narrow range
+    const token0 = (await chain.read(zPair, ABI.pair, "token0")).toLowerCase();
+    const thin0 = (await chain.read(thin, ABI.pool, "token0")).toLowerCase();
+    const cycle = [
+      { pool: { address: zPair, token0, token1: token0 === W ? Z : W, v3: false, fee: 3000n }, zeroForOne: token0 === W },
+      { pool: { address: thin, token0: thin0, token1: thin0 === W ? Z : W, v3: true, fee: 3000n }, zeroForOne: thin0 === Z },
+    ];
+    assert.equal((await tryAs(OPERATOR, cycle)).error, "WrongPayment", "the pool could only take part of the Z");
+    assert.equal(await balance(Z, executor), 0n);
+  });
+
+  test("rejects malformed paths", async () => {
+    const send = (path, amount = units(1)) =>
+      chain.send(OPERATOR, { to: executor, data: encodeFunctionData({ abi: artifact.abi, functionName: "execute", args: [path, amount, 0n] }) });
+    await assert.rejects(send("0x"));
+    await assert.rejects(send("0x" + "11".repeat(44)), "one hop is not a cycle");
+    await assert.rejects(send("0x" + "11".repeat(89)), "not a whole number of hops");
+    await assert.rejects(send("0x" + "11".repeat(88), 0n), "zero amount");
+  });
+
+  test("only the owner can change the operator or rescue tokens", async () => {
+    const stranger = chain.addresses[STRANGER];
+    await assert.rejects(chain.write(STRANGER, executor, artifact.abi, "setOperator", [stranger]));
+    await assert.rejects(chain.write(OPERATOR, executor, artifact.abi, "setOperator", [stranger]));
+    await assert.rejects(chain.write(OPERATOR, executor, artifact.abi, "rescue", [W]));
+    await chain.write(OWNER, executor, artifact.abi, "setOperator", [stranger]);
+    assert.equal((await chain.read(executor, artifact.abi, "operator")).toLowerCase(), stranger);
+    await chain.write(OWNER, executor, artifact.abi, "setOperator", [chain.addresses[OPERATOR]]);
+  });
+
+  test("the committed build matches the source", async () => {
+    const { build } = await import("../scripts/build-contract.mjs");
+    assert.deepEqual(build(), artifact, "run `npm run build:contract` after changing the contract");
+  });
+});
