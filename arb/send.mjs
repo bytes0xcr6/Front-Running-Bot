@@ -80,7 +80,9 @@ export async function sendTrade(operator, trade, { gasPrice, nativeUsd, tipShare
   const gas = trade.gas ? (trade.gas * 13n) / 10n : (expectedGas * 15n) / 10n; // some room over the rehearsal, more over a guess
   // Offer part of the expected profit as a tip, to be ordered ahead of rivals.
   const tipWei = BigInt(Math.max(0, Math.floor(((trade.netUsd * tipShare) / nativeUsd) * 1e18)));
-  const tip = tipWei / expectedGas;
+  // The tip is paid per unit of gas used. Without a rehearsal the gas is a guess, so the tip is
+  // spread over the whole limit: whatever the trade ends up using, it never pays more than agreed.
+  const tip = tipWei / (trade.gas ? expectedGas : gas);
   const raw = await account.signTransaction({
     type: "eip1559",
     chainId: operator.chainId,

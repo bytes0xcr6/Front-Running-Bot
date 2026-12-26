@@ -298,6 +298,11 @@ describe("finds and executes arbitrage", () => {
     const sent = await sending;
     assert.equal(sent.ok, true);
     assert.equal((await balance(W, owner)) - had, quick[0].profit, "and it leaves exactly what the bot worked out");
+    // Its gas was a guess, yet the tip stays within the agreed share of the profit.
+    const transaction = await chain.client.getTransaction({ hash: sent.hash });
+    const tipUsd = (Number(transaction.maxPriorityFeePerGas * sent.gasUsed) / 1e18) * bot.engine.nativeUsd;
+    assert.ok(tipUsd > 0 && tipUsd <= quick[0].netUsd * 0.3 + 1e-9, `tip $${tipUsd.toFixed(4)} of $${quick[0].netUsd.toFixed(4)}`);
+    assert.ok(Number(transaction.maxPriorityFeePerGas * transaction.gas) / 1e18 * bot.engine.nativeUsd <= quick[0].netUsd * 0.3 + 1e-9, "even if it used its whole gas limit");
 
     // A trade that then fails on the chain takes the trust away.
     bot.distrust(quick[0].cycle);
