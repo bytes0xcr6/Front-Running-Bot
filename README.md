@@ -18,6 +18,7 @@ Measure before you believe anything, including this file. `npm run study` replay
 - **The bot's own best finds were on Ethereum**: three trades worth $8.69 in those 25 minutes, the biggest of them ($8.54) still there a whole block later. Those are won by offering block builders a share of the profit in a private bundle, which the bot now does.
 - With free public nodes and public sending it is **not** profitable. What it takes to give it a chance is below; whether it then pays is something only a live trial with small amounts can tell.
 - **Measured again with Uniswap V4**, eleven chains for 54 minutes the same afternoon: the bot found 66 trades that the node confirmed, 17 of them through a V4 pool, and exactly one was still there a block later. Of 232 gaps seen over the whole day, 4 lasted a block (1.7%). See [With Uniswap V4](#with-uniswap-v4) and [What to expect](#what-to-expect).
+- **And again with Algebra and PancakeSwap Infinity**, seven chains for 40 minutes that evening: 73 trades the node confirmed ($10.18), 16 of them through an Algebra pool and one through an Infinity pool. Not one was still there a block later. The new pools widen what the bot sees; they do not change who gets there first. See [With Algebra and PancakeSwap Infinity](#with-algebra-and-pancakeswap-infinity) and [Other ways to earn](#other-ways-to-earn-researched-not-built).
 
 ### What you need for it to pay
 
@@ -216,7 +217,7 @@ Copies Ethereum, BSC, Base, Unichain, Polygon and Arbitrum as they are right now
 
 `npm run check:chains` checks that every chain's public nodes answer and can do what the bot asks of them, that PancakeSwap Infinity's contracts are where the settings say, and that the sequencers and block builders it would send to are there (nothing is sent).
 
-Results on 26 December 2026: `npm test` 117 of 117; copies of Ethereum 12 of 12, Base 8 of 8, BSC 2 of 2, Unichain 2 of 2, each with the profit received equal to the profit predicted; `check:chains` 29 of 29 (BSC's public node was too slow to serve history in one of two runs that afternoon: use your own).
+Results on 26 December 2026: `npm test` 139 of 139; copies of Ethereum 12 of 12, Base 10 of 10, BSC 3 of 3, Unichain 2 of 2, Polygon 2 of 2 and Arbitrum 1 of 1, each with the profit received equal to the profit predicted (through pools that set their fee again in each block, Algebra and Slipstream, within 0.05% of it); `check:chains` 29 of 29 in one run, and in three others Arc's public WebSocket or BSC's history did not answer in time: use your own nodes.
 
 Nothing has been sent to a real network: no contract deployed, no bundle, no transaction. That first step is yours.
 
@@ -288,6 +289,25 @@ Eleven chains at once on 26 December 2026, 15:25 to 15:49 and 15:53 to 16:23 UTC
 
 Three things this measurement found and fixed: BSC's public nodes take few kinds of event per request, and with V4's three more the bot started there with no history; a thin V4 pool on a copy of Unichain had to move further than the ticks the bot reads, and the trade stopped short (it now reads further out and took the whole $35.65); and the hooks above.
 
+### With Algebra and PancakeSwap Infinity
+
+Seven chains at once on 26 December 2026, 17:31 to 18:11 UTC (40 minutes), free public nodes, nothing sent, any trade that leaves more than two cents after gas:
+
+| Chain | Pools followed | Trades the node confirmed | Their sum | Through an Algebra pool | Through an Infinity pool | Still there a block later |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| BSC | 6,580 | 28 | $3.30 | 2, $0.07 | 1, $0.16 | 0 |
+| Arbitrum | 405 | 27 | $2.89 | 11, $1.06 | | 0 |
+| Base | 3,109 | 12 | $3.74 | 0 | 0 | 0 |
+| Polygon | 1,033 | 4 | $0.10 | 3, $0.07 | | 0 |
+| Avalanche | 152 | 2 | $0.15 | 0 | | 0 |
+| Sonic, Linea | 116 | 0 | | | | |
+
+- **What they add.** On Arbitrum, 11 of the 27 trades and over a third of the money go through an Algebra pool; on Polygon, three of four do. They are small: the largest trade of the 40 minutes was $1.38, on Base.
+- **What they do not change.** All 73 were gone by the next block. With public nodes and public sending, none would have been won.
+- **Infinity on BSC is mostly not for outsiders.** Of 194 trades the node refused there, 76 went through one of 31 Infinity pools, and 62 of those failed on the token's own transfer: pools that pair a token with a wrapped copy of it that only approved addresses can move. One real trade through Infinity was confirmed ($0.16). Pools that keep failing are now set aside for an hour and then six, not asked again every ten minutes.
+- On Arbitrum the node refused twelve trades through a V3 pool that held $64 and priced its token at a thirteenth of what the other pool did: a token nobody can sell. The rehearsal is what tells these apart, and why nothing is sent without one through a pool that has not earned trust.
+- The machine was also running the test suites, and Base's public node answered "usage limit" 5,588 times: the reaction times of this run (0.24 to 0.44 s on Polygon, Base and Avalanche, several seconds on BSC and Arbitrum) say nothing about the bot. The figures in [With Uniswap V4](#with-uniswap-v4) do.
+
 ### Against the bots that win
 
 What can be measured from outside, on the same recordings. The winners' figures are medians over the arbitrages the census saw them make.
@@ -315,6 +335,20 @@ There is no yearly return to quote, because there is no capital at work: the poo
 
 These are estimates from a few hours of one quiet day, not a promise, and the middle row has never been tried: nothing has been sent to a real network. `npm run study` on your own recordings of working days, and then a live trial with small amounts, are the only things that turn them into facts.
 
+
+## Other ways to earn (researched, not built)
+
+The same contract and the same exact math can serve other work that harms no trader. Researched on 26 December 2026; **none of it is built or tried, and every figure per day is an estimate** drawn from published totals, since nobody publishes what a small operator makes. Expect $0 in the first weeks of any of them.
+
+| | What | Why it suits this bot | Estimate for a small operator | First step |
+| --- | --- | --- | --- | --- |
+| 1 | **Backruns with a refund to the user**, on Ethereum: MEV-Share (open), then MEV Blocker and Blink (with a key) | Users who choose a private RPC let searchers bid to trade *behind* them, and most of the bid goes back to the user. It is the legitimate way to hear of a trade before its block. The stream answered without a key: 626 events in a minute, 72 with a swap | $0 to $60 a day. About $18,000 a day is left for all searchers together after bids | Listen to the stream and count what the bot could have closed |
+| 2 | **Liquidations** through auctions (Chainlink SVR, Atlas) and small lending markets (Morpho) | Decided by the bid and the selling route, not by speed | $0 most days, $50 to $1,000 on a day the market falls | A bond of 0.1 ETH, and a dry run on recorded liquidations |
+| 3 | **This same arbitrage on rollups with a public sequencer feed** (Robinhood Chain, Arbitrum, Base) | The feed shows trades as the sequencer orders them, a block before public nodes do | $0 to $50 a day, with a server near the sequencer ($100 to $400 a month) | `npm run study` on a week of Robinhood Chain |
+| 4 | **Filling UniswapX orders** without inventory | After the exclusive window anybody may fill; the contract can take the liquidity from the pools inside the fill | $0 to $30 a day | Read the open orders and simulate fills |
+| 5 | **Backruns on BSC** through 48Club's auction feed | The same as 1, where two builders make 96% of the blocks | $0 to $30 a day; needs about $2,300 of KOGE held | Only after 1 has shown results |
+
+Only bundles that put the user's transaction first, liquidations and fills. The same feeds are sold for copy trading and sniping: that is the machinery this repository left behind, and it stays out. Access rules change and some of these ask for a key or an application: check them before writing code. Ruled out for a small operator: solving for CoW Protocol (bond and KYC), resolving for 1inch Fusion (KYB), relaying for Across (inventory at risk). Worth adding as routes whichever way is chosen: Curve, Fluid and Aerodrome Slipstream on Ethereum.
 
 ## Speed
 
