@@ -5,7 +5,7 @@ import { createServer } from "node:http";
 import { after, describe, test } from "node:test";
 import { decodeFunctionData, encodeFunctionResult, parseAbi } from "viem";
 import { describePools } from "../arb/loader.mjs";
-import { endpoints, httpRpc, watchBlocks } from "../arb/node.mjs";
+import { endpoints, fetchLogs, httpRpc, watchBlocks } from "../arb/node.mjs";
 
 /** A local JSON-RPC node that answers with whatever `answer(request)` returns: { status } or a reply body. */
 async function fakeNode(answer) {
@@ -52,6 +52,28 @@ describe("asking several nodes", () => {
     const rpc = httpRpc([first.url, second.url]);
     await assert.rejects(rpc("eth_call", [{}]), (error) => error.data === "0x1234" && /eth_call: execution reverted/.test(error.message));
     assert.deepEqual([first.seen.length, second.seen.length], [1, 0]);
+  });
+
+  test("asks for events a few kinds at a time when the node takes no more, and keeps them in order", async () => {
+    // Like BSC's public nodes: at most four kinds of event per request.
+    const log = (block, index, topic) => ({ blockNumber: "0x" + block.toString(16), logIndex: "0x" + index.toString(16), topics: [topic] });
+    const chain = [log(5, 0, "0xa"), log(5, 1, "0xk"), log(5, 2, "0xb"), log(6, 0, "0xj"), log(6, 1, "0xa")];
+    const asked = [];
+    const node = await start(({ params }) => {
+      const wanted = params[0].topics[0];
+      asked.push(wanted.length);
+      if (wanted.length > 4) return { error: { code: -32005, message: "exceed max addresses or topics per search position" } };
+      return { result: chain.filter((l) => wanted.includes(l.topics[0])) };
+    });
+    const rpc = httpRpc([node.url]);
+    const topics = ["0xa", "0xb", "0xc", "0xd", "0xe", "0xf", "0xg", "0xh", "0xi", "0xj", "0xk"];
+    const logs = await fetchLogs(rpc, topics, 5, 6);
+    assert.deepEqual(logs, chain, "every event, in the order of the chain");
+    assert.deepEqual(asked, [11, 6, 3, 3, 3, 2], "it halves the request until the node takes it");
+    // And it remembers what this node takes: no refused request the next time.
+    asked.length = 0;
+    await fetchLogs(rpc, topics, 7, 8);
+    assert.deepEqual(asked, [3, 3, 3, 2]);
   });
 
   test("gives up, saying why, when every node stays busy", async () => {

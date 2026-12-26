@@ -124,6 +124,9 @@ export function census(capture, chain, positions, { minNetUsd = 0.005 } = {}) {
       }
       for (const address of [...book.unknown]) {
         const pool = book.add(address, structuredClone(capture.pools[address] ?? null));
+        // What a pool with a hook does to a trade is only known by rehearsing it, and a replay
+        // cannot: such pools are left out, or the gaps nobody can take would be counted as open.
+        if (pool?.hooked) pool.banned = true;
         if (pool && usable(pool)) changed.add(pool);
       }
       swapCount += swaps.length;
