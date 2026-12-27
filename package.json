@@ -1,20 +1,62 @@
 {
   "name": "frontrunningbot",
-  "version": "1.0.1",
-  "description": "",
+  "version": "2.0.0",
+  "description": "Atomic arbitrage bot for Uniswap V2, V3 and V4, Algebra and PancakeSwap Infinity pools that learns from its results, and a read-only sandwich detector",
+  "keywords": [
+    "arbitrage",
+    "dex",
+    "uniswap",
+    "uniswap-v4",
+    "pancakeswap",
+    "algebra",
+    "mev-share",
+    "backrun",
+    "flash-swap",
+    "evm",
+    "solidity",
+    "viem"
+  ],
+  "homepage": "https://github.com/bytes0xcr6/Front-Running-Bot#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/bytes0xcr6/Front-Running-Bot.git"
+  },
+  "bugs": {
+    "url": "https://github.com/bytes0xcr6/Front-Running-Bot/issues"
+  },
   "main": "bot.js",
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1",
-    "start": "nodemon bot.js"
+    "start": "node --env-file-if-exists=.env arb/run.mjs",
+    "detect": "node --env-file-if-exists=.env bot.js",
+    "arb": "node --env-file-if-exists=.env arb/run.mjs",
+    "arb:deploy": "node --env-file-if-exists=.env scripts/deploy.mjs",
+    "build:contract": "node scripts/build-contract.mjs",
+    "check:chains": "node scripts/check-chains.mjs",
+    "test": "node --test",
+    "test:fork": "FORK=all node --test test/arb.fork.test.mjs",
+    "bench": "node scripts/bench.mjs",
+    "study": "node --env-file-if-exists=.env scripts/study.mjs",
+    "mevshare": "node --env-file-if-exists=.env scripts/mevshare.mjs",
+    "learn:eval": "node scripts/learn-eval.mjs"
+  },
+  "engines": {
+    "node": ">=22.9"
   },
   "author": "0xcr6",
-  "license": "ISC",
+  "license": "MIT",
   "dependencies": {
-    "dotenv": "^16.0.3",
-    "ethers": "^6.1.0",
-    "express": "^4.18.2"
+    "viem": "^2.58.15"
   },
   "devDependencies": {
-    "nodemon": "^2.0.21"
+    "@cryptoalgebra/core": "2.0.0",
+    "@cryptoalgebra/integral-core": "1.2.10",
+    "@foundry-rs/anvil": "^1.7.1",
+    "@foundry-rs/forge": "^1.7.1",
+    "@openzeppelin/contracts": "5.1.0",
+    "@uniswap/v2-core": "^1.0.1",
+    "@uniswap/v3-core": "^1.0.1",
+    "@uniswap/v4-core": "^1.0.2",
+    "infinity-core": "https://github.com/pancakeswap/infinity-core/archive/3c5ef1be1f71442d8bc60cc6fd11f9c677b714df.tar.gz",
+    "solmate": "6.8.0"
   }
 }

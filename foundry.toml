@@ -1,0 +1,24 @@
+[profile.default]
+src = "contracts"
+out = "out"
+cache_path = "cache"
+solc = "0.8.28"
+evm_version = "cancun"
+optimizer = true
+optimizer_runs = 1000000
+bytecode_hash = "none"
+cbor_metadata = false
+
+# PancakeSwap Infinity's contracts for the tests, built the way PancakeSwap builds them.
+[profile.infinity]
+src = "contracts-infinity"
+out = "out/infinity"
+cache_path = "cache/infinity"
+solc = "0.8.26"
+via_ir = true
+optimizer_runs = 25666
+remappings = [
+  "infinity-core/=node_modules/infinity-core/",
+  "@openzeppelin/=node_modules/@openzeppelin/",
+  "solmate/=node_modules/solmate/",
+]
