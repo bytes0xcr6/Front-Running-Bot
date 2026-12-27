@@ -4,7 +4,8 @@
 /** The node addresses in a setting: one, several in a list, or several separated by commas. */
 export const endpoints = (setting) => [setting].flat().flatMap((url) => String(url).split(",")).map((url) => url.trim()).filter(Boolean);
 
-const BUSY = /too many|rate limit|limit exceeded|capacity/i; // how public nodes say "slow down"
+// How public nodes say "slow down", or "no more for today" (a free plan's allowance is spent).
+const BUSY = /too many|rate limit|limit exceeded|usage limit|quota|capacity/i;
 
 /**
  * JSON-RPC over HTTP. Given several nodes, it uses the first and moves on to
