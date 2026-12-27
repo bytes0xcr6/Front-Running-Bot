@@ -10,7 +10,7 @@ import { fileURLToPath } from "node:url";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
 const read = (path) => readFileSync(join(root, path), "utf8");
-const DOCUMENTS = ["README.md", "CONTRIBUTING.md", "SECURITY.md", ...readdirSync(join(root, "docs")).map((name) => "docs/" + name)];
+const DOCUMENTS = ["README.md", "CONTRIBUTING.md", "SECURITY.md", ...readdirSync(join(root, "docs")).filter((name) => name.endsWith(".md")).map((name) => "docs/" + name)];
 const CODE = [...readdirSync(join(root, "arb")).map((name) => "arb/" + name), ...readdirSync(join(root, "scripts")).map((name) => "scripts/" + name), "bot.js"].filter((path) => /\.m?js$/.test(path));
 
 /** The anchor GitHub gives a heading. */

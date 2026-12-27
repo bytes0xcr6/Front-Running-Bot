@@ -5,12 +5,11 @@
 **Atomic DEX arbitrage on 29 EVM chains.**<br>
 One transaction, no trading capital, and the trade is undone unless it profits.
 
-[![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
-![Node 22.9+](https://img.shields.io/badge/node-22.9%2B-brightgreen)
-![Solidity 0.8.28](https://img.shields.io/badge/solidity-0.8.28-363636)
-![29 chains](https://img.shields.io/badge/chains-29-blue)
-![174 tests](https://img.shields.io/badge/tests-174%20passing-brightgreen)
-[![Stars](https://img.shields.io/github/stars/bytes0xcr6/Front-Running-Bot?style=social)](https://github.com/bytes0xcr6/Front-Running-Bot/stargazers)
+[![License: MIT](docs/badges/license.svg)](LICENSE)
+![Node 22.9 or newer](docs/badges/node.svg)
+![Solidity 0.8.28](docs/badges/solidity.svg)
+![29 chains](docs/badges/chains.svg)
+![174 tests passing](docs/badges/tests.svg)
 
 [Quick start](#quick-start) · [Features](#features) · [How it works](#how-it-works) · [Go live](#go-live) · [Docs](#docs)
 
