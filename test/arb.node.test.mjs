@@ -46,6 +46,17 @@ describe("asking several nodes", () => {
     assert.deepEqual([busy.seen.length, limited.seen.length, fine.seen.length], [1, 1, 2]);
   });
 
+  test("moves on when a node's free allowance is spent, in the words public nodes use", async () => {
+    // Seen on a public node of Base on 27 December 2026: every request answered with this, for hours.
+    const spent = await start(() => ({ error: { code: -32001, message: "You've reached the usage limit for your current plan. To continue with higher limits and uninterrupted access, please upgrade" } }));
+    const quota = await start(() => ({ error: { code: -32005, message: "daily request quota reached" } }));
+    const fine = await start(() => ({ result: "0x10" }));
+    const rpc = httpRpc([spent.url, quota.url, fine.url]);
+    assert.equal(await rpc("eth_call", [{}]), "0x10");
+    assert.equal(await rpc("eth_call", [{}]), "0x10", "and it stays with the node that answers");
+    assert.deepEqual([spent.seen.length, quota.seen.length, fine.seen.length], [1, 1, 2]);
+  });
+
   test("does not ask again, nor anybody else, when the node refuses the request itself", async () => {
     const first = await start(() => ({ error: { code: 3, message: "execution reverted", data: "0x1234" } }));
     const second = await start(() => ({ result: "0x1" }));
