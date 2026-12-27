@@ -21,6 +21,7 @@ const blank = () => ({
   keep: undefined, keepOfFee: undefined, room0: undefined, room1: undefined, roomSqrtPrice: undefined, roomLiquidity: undefined, roomTick: undefined,
 });
 
+/** Every pool the bot has seen, by address, by pair and by token, kept current from the pools' own events. */
 export class Book {
   pools = new Map(); // address -> pool
   byPair = new Map(); // token -> other token -> pools trading the two (both ways round)

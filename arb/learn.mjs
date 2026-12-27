@@ -30,6 +30,7 @@ const record = (entry) => {
   return clamp(Math.log(rate / (1 - rate)) / 3, -1.5, 1.5);
 };
 
+/** What the bot has learned from its own results (see the top of this file), and what it decides with it. */
 export class Learner {
   /**
    * @param file             where to keep what was learned (nothing is kept if omitted)

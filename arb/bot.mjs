@@ -39,6 +39,10 @@ function liquidityAlong(pool, fromTick, liquidity, toTick) {
   return liquidity;
 }
 
+/**
+ * One chain, followed: keeps the Book current from each block's events, asks the Engine for
+ * trades and has the node rehearse them. It sends nothing itself: run.mjs does, with send.mjs.
+ */
 export class Bot {
   /**
    * @param rpc     async (method, params) => result, a JSON-RPC caller

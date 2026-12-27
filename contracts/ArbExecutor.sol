@@ -83,12 +83,17 @@ contract ArbExecutor {
         uint256 next; // where the next hop starts in the path
     }
 
+    /// @param owner_ who receives every profit, and the only one who can change the operator
+    ///        or rescue tokens. A wallet kept offline.
+    /// @param operator_ the key the bot signs with. It can only run trades.
     constructor(address owner_, address operator_) {
         if (owner_ == address(0)) revert NotOwner();
         owner = owner_;
         operator = operator_;
     }
 
+    /// Puts another key in the operator's place (for instance, when the old one may have
+    /// leaked). Only the owner can.
     function setOperator(address operator_) external {
         if (msg.sender != owner) revert NotOwner();
         operator = operator_;

@@ -27,6 +27,7 @@ import { backrunData } from "./executor.mjs";
 import { cyclesBehind, readHint } from "./mevshare.mjs";
 import { LOOK_GAS_PER_POOL } from "./send.mjs";
 
+/** Where bundles go when the chain's settings name no other MEV-Share node: Flashbots' own. */
 export const MEVSHARE_RELAY = "https://relay.flashbots.net";
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));

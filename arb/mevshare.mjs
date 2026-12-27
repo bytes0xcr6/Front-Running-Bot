@@ -13,6 +13,7 @@ import { usable } from "./book.mjs";
 import { cyclesThrough } from "./cycles.mjs";
 import { TOPIC } from "./events.mjs";
 
+/** Flashbots' public stream of MEV-Share hints for Ethereum. No key is needed to read it. */
 export const STREAM = "https://mev-share.flashbots.net";
 
 /**

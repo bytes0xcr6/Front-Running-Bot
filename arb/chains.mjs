@@ -28,6 +28,7 @@
 
 const token = (symbol, decimals, stable = false) => ({ symbol, decimals, stable });
 
+/** The chains the bot knows, by the name given on the command line. The fields are explained above. */
 export const CHAINS = {
   ethereum: {
     id: 1,

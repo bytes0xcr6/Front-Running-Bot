@@ -1,12 +1,14 @@
 // Exact pool math, in integers, mirroring what the pools compute on chain.
 // Fees are in millionths (3000 = 0.3%).
 
+/** A fee of 100%, in the unit fees are kept in. */
 export const FEE_UNITS = 1_000_000n;
 const Q96 = 1n << 96n;
 const MAX_UINT256 = (1n << 256n) - 1n;
 
 // ---- Uniswap V2 style: constant product ----
 
+/** What a V2 style pair pays out for `amountIn`, rounded as the pair itself rounds. */
 export function v2Out(amountIn, reserveIn, reserveOut, fee) {
   const lessFee = amountIn * (FEE_UNITS - fee);
   return (lessFee * reserveOut) / (reserveIn * FEE_UNITS + lessFee);

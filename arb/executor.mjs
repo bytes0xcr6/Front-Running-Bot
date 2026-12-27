@@ -2,6 +2,7 @@
 import { readFileSync } from "node:fs";
 import { concatHex, decodeAbiParameters, decodeErrorResult, decodeFunctionResult, encodeFunctionData, numberToHex, padHex } from "viem";
 
+/** The compiled contract, its ABI and bytecode: written by `npm run build:contract`. */
 export const artifact = JSON.parse(readFileSync(new URL("./ArbExecutor.json", import.meta.url), "utf8"));
 
 /**
@@ -49,6 +50,7 @@ export function encodePath(cycle) {
   );
 }
 
+/** Calldata for `execute`: trade exactly `amountIn` along the cycle and revert unless it brings back `minProfit` more. */
 export const executeData = (cycle, amountIn, minProfit) =>
   encodeFunctionData({ abi: artifact.abi, functionName: "execute", args: [encodePath(cycle), amountIn, minProfit] });
 

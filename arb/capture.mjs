@@ -13,6 +13,7 @@ import { fetchLogs } from "./node.mjs";
 const write = (value) => JSON.stringify(value, (_, v) => (typeof v === "bigint" ? v + "n" : v));
 const read = (text) => JSON.parse(text, (_, v) => (typeof v === "string" && /^-?\d+n$/.test(v) ? BigInt(v.slice(0, -1)) : v));
 
+/** A recording in the making: the pools as the chain described them and every block's events, in order. */
 export class Capture {
   constructor(chain, gasPrice) {
     this.data = { chain, gasPrice, pools: {}, blocks: [] };
@@ -32,6 +33,7 @@ export class Capture {
   }
 }
 
+/** Reads a recording that `Capture.save` wrote. */
 export function loadCapture(path) {
   const data = read(gunzipSync(readFileSync(path)).toString());
   for (const [address, meta] of Object.entries(data.pools)) data.pools[address] = meta && read(meta);

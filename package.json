@@ -2,6 +2,28 @@
   "name": "frontrunningbot",
   "version": "2.0.0",
   "description": "Atomic arbitrage bot for Uniswap V2, V3 and V4, Algebra and PancakeSwap Infinity pools that learns from its results, and a read-only sandwich detector",
+  "keywords": [
+    "arbitrage",
+    "dex",
+    "uniswap",
+    "uniswap-v4",
+    "pancakeswap",
+    "algebra",
+    "mev-share",
+    "backrun",
+    "flash-swap",
+    "evm",
+    "solidity",
+    "viem"
+  ],
+  "homepage": "https://github.com/bytes0xcr6/Front-Running-Bot#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/bytes0xcr6/Front-Running-Bot.git"
+  },
+  "bugs": {
+    "url": "https://github.com/bytes0xcr6/Front-Running-Bot/issues"
+  },
   "main": "bot.js",
   "scripts": {
     "start": "node --env-file-if-exists=.env arb/run.mjs",

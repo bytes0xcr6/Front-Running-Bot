@@ -14,6 +14,7 @@ const GAS_ALGEBRA = 60_000; // an Algebra pool calls its plugin before and after
 const hopGas = (pool) =>
   pool.v4 ? GAS_V4_HOP + (pool.native ? GAS_NATIVE : 0) : pool.v3 ? GAS_V3_HOP + (pool.algebra ? GAS_ALGEBRA : 0) : GAS_V2_HOP;
 
+/** Finds the trades: for the pools that changed, the cycles through them, sized, priced in dollars, best first. */
 export class Engine {
   /**
    * @param book   the Book of pools

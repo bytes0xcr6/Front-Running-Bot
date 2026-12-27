@@ -144,6 +144,7 @@ export async function backrunReport({ hints, blocks, gaps, transactions = new Ma
 
 const money = (n) => "$" + n.toFixed(n < 10 ? 2 : 0);
 
+/** Prints a report made by `backrunReport`, for a person to read. */
 export function printBackrunReport(report, print = console.log) {
   const { hints, landed, gaps, visible, winners } = report;
   if (report.chain) print(`${report.chain}: ${report.blocks} blocks (${report.minutes} min), ${report.swaps} swaps in ${report.pools} pools`);

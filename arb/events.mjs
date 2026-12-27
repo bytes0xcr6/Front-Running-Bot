@@ -1,6 +1,7 @@
 // The pool events the bot follows, and how to read them.
 import { toEventSelector } from "viem";
 
+/** The first topic of every event the bot follows, by name. */
 export const TOPIC = {
   // Uniswap V2 style pairs (and their many forks)
   v2Sync: toEventSelector("Sync(uint112,uint112)"),
@@ -25,6 +26,7 @@ export const TOPIC = {
 // Algebra pools (QuickSwap, Camelot, THENA and many more) report swaps and positions with
 // the very events of Uniswap V3: they need no topics of their own.
 
+/** All of them, for one subscription to everything. */
 export const ALL_TOPICS = Object.values(TOPIC);
 
 const KIND = {

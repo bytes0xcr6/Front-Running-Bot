@@ -240,6 +240,7 @@ function lingering(gaps, top = 10) {
     .map((route) => ({ ...route, usd: +route.usd.toFixed(4) }));
 }
 
+/** The census in figures: how many gaps and how much, by how fast they closed, by who closed them, and which routes outlived their block. */
 export function summarise(gaps, minutes) {
   const taken = gaps.filter((o) => o.how.startsWith("arbitrage"));
   const waited = taken.filter((o) => o.closedBlock > o.openedBlock);
