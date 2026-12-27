@@ -1,6 +1,7 @@
 // The connection to the node: several HTTP nodes with one taking over from
 // another, following blocks by polling, and reads that fit what a node allows.
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { createServer } from "node:http";
 import { after, describe, test } from "node:test";
 import { decodeFunctionData, encodeFunctionResult, parseAbi } from "viem";
@@ -23,6 +24,35 @@ async function fakeNode(answer) {
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   return { url: `http://127.0.0.1:${server.address().port}`, seen, close: () => server.close() };
+}
+
+/**
+ * A local WebSocket node, just enough of the protocol for one JSON message each way at a time.
+ * `answer(message, connection)` returns the reply to send, or nothing.
+ */
+async function fakeSocketNode(answer) {
+  let connections = 0;
+  const server = createServer();
+  server.on("upgrade", (request, socket) => {
+    const connection = ++connections;
+    const accept = createHash("sha1").update(request.headers["sec-websocket-key"] + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest("base64");
+    socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
+    socket.on("error", () => {});
+    socket.on("data", (frame) => {
+      if ((frame[0] & 0x0f) === 8) return socket.end(Buffer.from([0x88, 0])); // the client closes: close back
+      if ((frame[0] & 0x0f) !== 1) return;
+      const long = (frame[1] & 0x7f) === 126;
+      const length = long ? frame.readUInt16BE(2) : frame[1] & 0x7f;
+      const mask = frame.subarray(long ? 4 : 2, long ? 8 : 6);
+      const text = Buffer.from(frame.subarray(long ? 8 : 6, (long ? 8 : 6) + length).map((byte, i) => byte ^ mask[i % 4])).toString();
+      const reply = answer(JSON.parse(text), connection);
+      if (!reply) return;
+      const body = Buffer.from(JSON.stringify(reply));
+      socket.write(Buffer.concat([body.length < 126 ? Buffer.from([0x81, body.length]) : Buffer.from([0x81, 126, body.length >> 8, body.length & 255]), body]));
+    });
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  return { url: `ws://127.0.0.1:${server.address().port}`, connections: () => connections, close: () => (server.closeAllConnections(), server.close()) };
 }
 
 describe("asking several nodes", () => {
@@ -55,6 +85,14 @@ describe("asking several nodes", () => {
     assert.equal(await rpc("eth_call", [{}]), "0x10");
     assert.equal(await rpc("eth_call", [{}]), "0x10", "and it stays with the node that answers");
     assert.deepEqual([spent.seen.length, quota.seen.length, fine.seen.length], [1, 1, 2]);
+  });
+
+  test("a plan's time limit is a busy node too", async () => {
+    // Seen on another public node of Base the same day, for one request in a few hundred.
+    const slow = await start(() => ({ error: { code: 30, message: "Request timeout on the free plan, please upgrade to paid plan" } }));
+    const fine = await start(() => ({ result: "0x10" }));
+    assert.equal(await httpRpc([slow.url, fine.url])("eth_call", [{}]), "0x10");
+    assert.deepEqual([slow.seen.length, fine.seen.length], [1, 1]);
   });
 
   test("does not ask again, nor anybody else, when the node refuses the request itself", async () => {
@@ -174,4 +212,34 @@ describe("reading many pools in one request", () => {
   test("any other failure is not swallowed", async () => {
     await assert.rejects(describePools(async () => Promise.reject(new Error("eth_call: HTTP 500")), [pair(1)]), /HTTP 500/);
   });
+});
+
+test("a WebSocket node too busy to take the subscription is asked again at once, on a new connection", async () => {
+  // Seen on Arc's public node on 27 December 2026: "rate limit exceeded" to one subscription in two.
+  const topics = Array.from({ length: 13 }, (_, i) => "0x" + String(i).padStart(64, "0")); // as many as the bot follows
+  const node = await fakeSocketNode((message, connection) =>
+    message.method !== "eth_subscribe" ? null : connection === 1 ? { jsonrpc: "2.0", id: message.id, error: { code: -32005, message: "rate limit exceeded" } } : { jsonrpc: "2.0", id: message.id, result: "0xabc" },
+  );
+  const said = [];
+  const started = Date.now();
+  const connected = await new Promise((resolve) => {
+    const stop = watchBlocks({ ws: node.url, rpc: async () => "0x1", topics, onBlock: () => {}, onStatus: (status) => (said.push(status), status === "connected" && (stop(), resolve(true))) });
+    setTimeout(() => (stop(), resolve(false)), 5000);
+  });
+  node.close();
+  assert.ok(connected, "it is subscribed: " + said.join(" | "));
+  assert.equal(node.connections(), 2);
+  assert.match(said[0], /subscription refused: rate limit exceeded/);
+  assert.ok(Date.now() - started < 3000, "without waiting for the connection to go quiet");
+});
+
+test("a WebSocket node that does not offer subscriptions is not asked over and over", async () => {
+  const node = await fakeSocketNode((message) => (message.method === "eth_subscribe" ? { jsonrpc: "2.0", id: message.id, error: { code: -32601, message: "the method eth_subscribe does not exist" } } : null));
+  const said = [];
+  const stop = watchBlocks({ ws: node.url, rpc: async () => "0x1", topics: [], onBlock: () => {}, onStatus: (status) => said.push(status) });
+  await new Promise((resolve) => setTimeout(resolve, 1200));
+  stop();
+  node.close();
+  assert.equal(node.connections(), 1, "one connection, kept: " + said.join(" | "));
+  assert.match(said[0], /subscription refused/);
 });
