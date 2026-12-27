@@ -1,5 +1,6 @@
 // The documents say what the code does: every setting the code reads is explained, every
-// command is listed, every link leads somewhere and every file they name exists.
+// command is listed, every link leads somewhere and every file they name exists. The README
+// is the short way in; the whole of it is in docs/.
 // No network and no chain: this only reads the repository's own files.
 import assert from "node:assert/strict";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
@@ -23,7 +24,10 @@ const anchor = (heading) =>
     .replace(/ /g, "-");
 const anchorsOf = (path) => new Set([...read(path).matchAll(/^#{1,6} (.+)$/gm)].map((match) => anchor(match[1])));
 
-test("every setting the code reads is explained in the README and in .env.example", () => {
+/** The README and everything under docs/, as one text. */
+const guides = () => DOCUMENTS.filter((path) => path === "README.md" || path.startsWith("docs/")).map(read).join("\n");
+
+test("every setting the code reads is explained in the documents and in .env.example", () => {
   const settings = new Set();
   for (const path of CODE) {
     const source = read(path);
@@ -31,14 +35,14 @@ test("every setting the code reads is explained in the README and in .env.exampl
     for (const match of source.matchAll(/\{([A-Z0-9_,\s]+)\}\s*=\s*process\.env\b/g)) for (const name of match[1].split(",")) settings.add(name.trim());
   }
   assert.ok(settings.size > 20, "the settings were found in the code");
-  const [readme, example] = [read("README.md"), read(".env.example")];
+  const [readme, example] = [guides(), read(".env.example")];
   const named = (text, name) => new RegExp("\\b" + name + "\\b").test(text);
-  assert.deepEqual([...settings].filter((name) => !named(readme, name)).sort(), [], "settings the README does not name");
+  assert.deepEqual([...settings].filter((name) => !named(readme, name)).sort(), [], "settings the documents do not name");
   assert.deepEqual([...settings].filter((name) => !named(example, name)).sort(), [], "settings .env.example does not name");
 });
 
-test("every command of package.json is in the README", () => {
-  const readme = read("README.md");
+test("every command of package.json is in the documents", () => {
+  const readme = guides();
   const missing = Object.keys(JSON.parse(read("package.json")).scripts).filter((name) => {
     const typed = name === "start" || name === "test" ? `npm ${name}` : `npm run ${name}`;
     return !new RegExp(typed.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "(?![\\w:-])").test(readme);
@@ -74,4 +78,10 @@ test("every file the documents name exists", () => {
 test("every file of the bot says what it is for in its first lines", () => {
   const silent = [...CODE, "detector.js", "test/helpers/chain.mjs", "test/helpers/mevshare.mjs"].filter((path) => !/^(\/\/|\/\*|#!)/.test(read(path)));
   assert.deepEqual(silent, []);
+});
+
+test("the README stays short, and says how to start", () => {
+  const readme = read("README.md");
+  assert.ok(readme.split("\n").length < 260, "the long explanations belong in docs/");
+  for (const needed of ["npm install", "npm start base", "--live", "docs/usage.md", "docs/reference.md"]) assert.ok(readme.includes(needed), needed);
 });

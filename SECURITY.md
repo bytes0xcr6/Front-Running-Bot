@@ -36,4 +36,4 @@ There is no bounty. Reports are read and answered, and a fix is credited to whoe
 
 ## What this project will not do
 
-It does not trade in front of or around other people's transactions, and it does not read the public mempool. See [What it does not do](README.md#what-it-does-not-do).
+It does not trade in front of or around other people's transactions, and it does not read the public mempool. See [What it does not do](docs/how-it-works.md#what-it-does-not-do).

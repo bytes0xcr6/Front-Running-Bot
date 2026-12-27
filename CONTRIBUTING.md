@@ -1,6 +1,6 @@
 # Contributing
 
-Thank you for looking. This is a small project with one rule above the others: **what the README says must be true and measured**. A change is welcome when it comes with the test or the measurement that shows it.
+Thank you for looking. This is a small project with one rule above the others: **what the documents say must be true and measured**. A change is welcome when it comes with the test or the measurement that shows it.
 
 ## Setting up
 
@@ -17,7 +17,7 @@ npm test
 
 ## Where things are
 
-The README has a [map of the files](README.md#repository-layout) and a [list of every command and setting](README.md#commands-and-settings). Every file starts with a comment that says what it is for.
+The reference has a [map of the files](docs/reference.md#repository-layout) and a [list of every command and setting](docs/reference.md#commands-and-settings). Every file starts with a comment that says what it is for.
 
 ## What a change must come with
 
@@ -26,7 +26,7 @@ The README has a [map of the files](README.md#repository-layout) and a [list of 
 | The bot's decisions, math or sending | A test in `test/` that fails without the change. For pool math, the profit received must equal the profit predicted to the last unit. |
 | `contracts/ArbExecutor.sol` | `npm run build:contract` (commit the new `arb/ArbExecutor.json`), tests for the new behaviour **and** for what a hostile caller or pool could do with it, and the fork tests: `npm run test:fork`. |
 | A chain in `arb/chains.mjs` | `npm run check:chains`. |
-| A setting or a command | `.env.example` and the tables in the README. `test/docs.test.mjs` fails otherwise. |
+| A setting or a command | `.env.example` and the tables in `docs/reference.md`. `test/docs.test.mjs` fails otherwise. |
 | A claim about speed | `npm run bench` before and after, on the same recording. The fingerprint of the trades must not change. |
 | A claim about money | A recording and the command that reproduces the figure, in `docs/measurements.md`. No estimates presented as results. |
 
