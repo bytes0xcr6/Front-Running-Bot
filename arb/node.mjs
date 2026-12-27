@@ -5,7 +5,7 @@
 export const endpoints = (setting) => [setting].flat().flatMap((url) => String(url).split(",")).map((url) => url.trim()).filter(Boolean);
 
 // How public nodes say "slow down", or "no more for today" (a free plan's allowance is spent).
-const BUSY = /too many|rate limit|limit exceeded|usage limit|quota|capacity/i;
+const BUSY = /too many|rate limit|limit exceeded|usage limit|quota|capacity|free plan/i;
 
 /**
  * JSON-RPC over HTTP. Given several nodes, it uses the first and moves on to
@@ -191,8 +191,12 @@ export function watchBlocks({ ws, rpc, topics, onBlock, onStatus = () => {}, set
       hadTraffic();
       const message = JSON.parse(data);
       if (message.id === 1) {
-        if (message.error) onStatus("subscription refused: " + message.error.message);
-        else {
+        if (message.error) {
+          onStatus("subscription refused: " + message.error.message);
+          // A busy node takes it a moment later: ask again on a new connection, after the usual wait.
+          // Any other refusal stands, and the chain is followed by polling.
+          if (BUSY.test(message.error.message ?? "")) socket.close();
+        } else {
           attempt = 0;
           onStatus("connected");
         }
