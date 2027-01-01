@@ -18,8 +18,8 @@ One transaction, no trading capital, and the trade is undone unless it profits.
 ## Quick start
 
 ```bash
-git clone https://github.com/bytes0xcr6/Front-Running-Bot
-cd Front-Running-Bot
+git clone https://github.com/bytes0xcr6/mev-arbitrage-bot
+cd mev-arbitrage-bot
 npm install
 npm start base
 ```
@@ -222,6 +222,7 @@ Read-only: it watches PancakeSwap on BNB Smart Chain and never sends a transacti
 | 📊 [Measurements](docs/measurements.md) | What was measured on real chains, with the commands to measure again |
 | 🔐 [Security](SECURITY.md) | Keys, and how to report a vulnerability |
 | 🤝 [Contributing](CONTRIBUTING.md) | How to set up and what a change needs |
+| 📝 [Changelog](CHANGELOG.md) | What changed in version 2 |
 
 ## Contributing
 

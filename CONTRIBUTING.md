@@ -7,8 +7,8 @@ Thank you for looking. This is a small project with one rule above the others: *
 You need [Node.js](https://nodejs.org/) 22.9 or newer. Nothing else: the Solidity compiler and the local chain (Foundry's `forge` and `anvil`) come with `npm install`.
 
 ```
-git clone https://github.com/bytes0xcr6/Front-Running-Bot
-cd Front-Running-Bot
+git clone https://github.com/bytes0xcr6/mev-arbitrage-bot
+cd mev-arbitrage-bot
 npm install
 npm test
 ```
