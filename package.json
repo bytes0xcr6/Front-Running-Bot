@@ -1,5 +1,5 @@
 {
-  "name": "frontrunningbot",
+  "name": "mev-arbitrage-bot",
   "version": "2.0.0",
   "description": "Atomic arbitrage bot for Uniswap V2, V3 and V4, Algebra and PancakeSwap Infinity pools that learns from its results, and a read-only sandwich detector",
   "keywords": [
@@ -16,13 +16,13 @@
     "solidity",
     "viem"
   ],
-  "homepage": "https://github.com/bytes0xcr6/Front-Running-Bot#readme",
+  "homepage": "https://github.com/bytes0xcr6/mev-arbitrage-bot#readme",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/bytes0xcr6/Front-Running-Bot.git"
+    "url": "git+https://github.com/bytes0xcr6/mev-arbitrage-bot.git"
   },
   "bugs": {
-    "url": "https://github.com/bytes0xcr6/Front-Running-Bot/issues"
+    "url": "https://github.com/bytes0xcr6/mev-arbitrage-bot/issues"
   },
   "main": "bot.js",
   "scripts": {

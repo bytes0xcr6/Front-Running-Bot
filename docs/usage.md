@@ -12,8 +12,8 @@ Back to the [README](../README.md).
 You need [Node.js](https://nodejs.org/) 22.9 or newer.
 
 ```
-git clone https://github.com/bytes0xcr6/Front-Running-Bot
-cd Front-Running-Bot
+git clone https://github.com/bytes0xcr6/mev-arbitrage-bot
+cd mev-arbitrage-bot
 npm install
 npm start base
 ```
