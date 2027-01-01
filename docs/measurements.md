@@ -8,6 +8,7 @@ anybody can measure again: figures from a few hours of one day are a start, not 
 
 Back to the [README](../README.md).
 
+- [Is it profitable?](#is-it-profitable)
 - [Who takes the money](#who-takes-the-money)
 - [What the bot found](#what-the-bot-found)
 - [With Uniswap V4](#with-uniswap-v4)
@@ -16,6 +17,62 @@ Back to the [README](../README.md).
 - [The bundle the bot would have sent](#the-bundle-the-bot-would-have-sent)
 - [Against the bots that win](#against-the-bots-that-win)
 - [What to expect](#what-to-expect)
+- [Other ways to earn](#other-ways-to-earn)
+
+## Is it profitable?
+
+Measure before you believe anything, including this file. `npm run study` replays a recording of a chain and follows every price gap from the trade that opened it to the trade that closed it: who took it, how fast, and what they paid. Ten chains for 25 minutes on 26 December 2026 ([details](#who-takes-the-money)):
+
+- **Most of the money is taken inside the block that opened the gap**, by bots that see transactions before their block is published. This bot does not do that (see [What it does not do](how-it-works.md#what-it-does-not-do)) and does not compete for it.
+- **What is left once the block is out is small and paid for dearly**: about $90 a day on Base and $160 a day on BSC *for all bots together*, and the winners gave up 80% of their gain in fees.
+- **The bot's own best finds were on Ethereum**: three trades worth $8.69 in those 25 minutes, the biggest of them ($8.54) still there a whole block later. Those are won by offering block builders a share of the profit in a private bundle, which the bot now does.
+- With free public nodes and public sending it is **not** profitable. What it takes to give it a chance is below; whether it then pays is something only a live trial with small amounts can tell.
+- **Measured again with Uniswap V4**, eleven chains for 54 minutes the same afternoon: the bot found 66 trades that the node confirmed, 17 of them through a V4 pool, and exactly one was still there a block later. Of 232 gaps seen over the whole day, 4 lasted a block (1.7%). See [With Uniswap V4](#with-uniswap-v4) and [What to expect](#what-to-expect).
+- **And again with Algebra and PancakeSwap Infinity**, seven chains for 40 minutes that evening: 73 trades the node confirmed ($10.18), 16 of them through an Algebra pool and one through an Infinity pool. Not one was still there a block later. The new pools widen what the bot sees; they do not change who gets there first. See [With Algebra and PancakeSwap Infinity](#with-algebra-and-pancakeswap-infinity) and [Other ways to earn](#other-ways-to-earn).
+- **MEV-Share, listened to for 48 minutes** on Ethereum that night, nothing sent: six of the transactions it announced opened a gap this bot can close, $219 in all. Each was then tried for real on a local copy of its block, with the contract placed right behind the transaction: it collected $217 for 41 cents of gas. Two of the six ($140) were sandwiches by another bot, which is not a place to bid for; two ($77) had nobody right behind them. It is the first thing measured here that the bot could have won, and it rests on two events. See [MEV-Share, measured](#mev-share-measured).
+- **Sending those bundles is now built**, the announced transaction always first, and tried on local copies of the same six blocks from the hint alone: four trades made, each for what the bot expected to the cent or better, two not offered because they would not have covered their gas. No bundle has been sent to a real network: what share of the gain wins a place is not known. See [The bundle the bot would have sent](#the-bundle-the-bot-would-have-sent).
+
+### What it would have made, and with how much money
+
+On the only thing measured so far that this bot could have won, [backruns through MEV-Share](usage.md#backruns-through-mev-share). Two recordings of Ethereum on 26 December 2026, 107 minutes in all. For every gap an announced transaction opened, the bundle the bot would have sent was built from the hint alone and run on a local copy of its block, offering 70% of the gain to the builder ([the tables](#the-bundle-the-bot-would-have-sent)).
+
+**The money it needs**
+
+| | How much | Notes |
+| --- | --- | --- |
+| Capital to trade with | $0 | The first pool lends what the trade needs and is repaid inside the same transaction. More money does not earn more. |
+| Deploying the contract, once | About $1.50 | 3.67 million gas, at that night's price ($0.42 per million gas, which is low: it moves with the price of gas). |
+| Gas for each trade | $0.04 to $0.11 | Paid only for trades that are made: a bundle that loses or finds nothing is left out and costs nothing. |
+| ETH in the operator key, to pay builders | About $150 | Four of the six trades were in USDT. There the builder is paid with the operator's ETH and the profit arrives at the owner in USDT: $151 advanced over 48 minutes ($91 for the largest), $218 received. Trades that start with WETH pay the builder out of the trade and need none. |
+
+So: **about $150 to $200 of ETH in the operator key**, most of it advanced to builders and returned as USDT to the owner.
+
+**What it would have kept**, after the builder's share and the gas:
+
+| If | Bundles | Kept in 107 minutes |
+| --- | ---: | ---: |
+| every bundle had won its place | 6 | $67.39 |
+| it had won only where no bot had also traded in front of the sender (no sandwiches) | 4 | $25.40 |
+| it had won only where nobody was right behind the sender on the chain | 2 | $24.96 |
+| it had won none | 0 | $0.00, and nothing spent |
+
+- **Which row is true is not known.** A place is won by offering the builder more than the others do, and no bundle has been sent. Somebody was already right behind five of the nine gaps of the second hour.
+- **Nearly all of it is the first hour.** The second brought $0.44. Do not multiply either by a day: record your own.
+- At a larger share the bot keeps less of each trade and wins more of them. `BACKRUN_SHARE` sets it; a dry run for a day shows who is right behind each announced transaction, before anything is risked.
+
+On confirmed blocks alone (no MEV-Share), free public nodes: about $0 to $3 a day ([What to expect](#what-to-expect)).
+
+### What you need for it to pay
+
+| | What | Why | Cost |
+| --- | --- | --- | --- |
+| 1 | Send in private to block builders (Ethereum, BSC) | A trade that lost the race is not included and costs nothing. In public every late trade costs its gas. | Built in, free. A share of each profit goes to the builder (`TIP_SHARE`, 0.7 by default there). |
+| 2 | Let the contract decide (`attempt`) on every other chain | Arriving late costs a look (about 45,000 gas) and not a failed trade (170,000 to 650,000). | Built in. |
+| 3 | Your own node next to the sequencer, per chain | Deciding and signing take the bot about a millisecond; a public node adds 200 ms, which is a whole block on Base (200 ms) or Arbitrum (250 ms). | From about $500 a month per chain (Base: US East; Arbitrum: AWS us-east-2; OP Mainnet: Netherlands). |
+| 4 | Gas money in the operator key, topped up | Tips are paid by the operator in the chain's coin; profits arrive at the owner in the token traded. | 0.05 ETH is enough to start on Ethereum; cents on the rollups. |
+| 5 | Pools and chains the big bots ignore | On the busy pairs twenty bots bid for every cent. On Robinhood Chain, six months old, the winners paid 42% of their gain; on Base, 81%. | `npm run study` on your own recordings shows where gaps live longest. |
+
+A node of your own costs more than the whole of Base left on the table in the measurement. Start with number 1 on Ethereum, which costs nothing to try: a bundle that does not win is never charged.
 
 ## Who takes the money
 
@@ -146,7 +203,7 @@ All six hints gave the pool and the amounts. Each gap, tried again on a copy of 
 
 ## The bundle the bot would have sent
 
-Sending is built ([Backruns through MEV-Share](../README.md#backruns-through-mev-share)) and has run in two places, neither of them a real network:
+Sending is built ([Backruns through MEV-Share](usage.md#backruns-through-mev-share)) and has run in two places, neither of them a real network:
 
 - **On a local chain, against a stand-in for the MEV-Share node** that keeps the real one's rules (`test/arb.backrun.test.mjs`): it only takes bundles that name a pending transaction first, tries each on the block it would be in, drops those that revert, keeps the one that pays the builder most and refunds 90% of that to the sender. The sender gets the very price they would have got alone; a bundle that finds nothing is left out and costs nothing; a rival who offers more wins the place.
 - **On local copies of the six recorded blocks**, from the hint alone (`npm run mevshare -- report … --bundle`). The pools are rebuilt as the bot would have had them one block earlier, the hint is all it is given, and the transaction it would have signed is placed right behind the announced one. At `BACKRUN_SHARE` 0.7:
@@ -208,3 +265,17 @@ There is no yearly return to quote, because there is no capital at work: the poo
 | A node of your own next to each sequencer | A part of what outlives its block on Base: $47 to $90 a day among some twenty bots, the winners keeping 20% to 70% | About $17 a day per chain: more than it is likely to bring at this volume |
 
 These are estimates from a few hours of one quiet day, not a promise, and the middle row has never been tried: nothing has been sent to a real network. `npm run study` on your own recordings of working days, and then a live trial with small amounts, are the only things that turn them into facts.
+
+## Other ways to earn
+
+The same contract and the same exact math can serve other work that harms no trader. Researched on 26 December 2026. The first has since been [listened to, measured](#mev-share-measured) and [built](usage.md#backruns-through-mev-share), with nothing sent to a real network; **the rest is not built or tried, and every figure per day is an estimate** drawn from published totals, since nobody publishes what a small operator makes. Expect $0 in the first weeks of any of them.
+
+| | What | Why it suits this bot | Estimate for a small operator | First step |
+| --- | --- | --- | --- | --- |
+| 1 | **Backruns with a refund to the user**, on Ethereum: MEV-Share (open), then MEV Blocker and Blink (with a key) | Users who choose a private RPC let searchers bid to trade *behind* them, and most of the bid goes back to the user. It is the legitimate way to hear of a trade before its block. The stream answered without a key: 626 events in a minute, 72 with a swap | $0 to $60 a day. About $18,000 a day is left for all searchers together after bids | Built: `MEVSHARE=1 npm start ethereum` ([how](usage.md#backruns-through-mev-share)), tried on local chains and local copies of recorded blocks. Next, a dry run for a day, then small |
+| 2 | **Liquidations** through auctions (Chainlink SVR, Atlas) and small lending markets (Morpho) | Decided by the bid and the selling route, not by speed | $0 most days, $50 to $1,000 on a day the market falls | A bond of 0.1 ETH, and a dry run on recorded liquidations |
+| 3 | **This same arbitrage on rollups with a public sequencer feed** (Robinhood Chain, Arbitrum, Base) | The feed shows trades as the sequencer orders them, a block before public nodes do | $0 to $50 a day, with a server near the sequencer ($100 to $400 a month) | `npm run study` on a week of Robinhood Chain |
+| 4 | **Filling UniswapX orders** without inventory | After the exclusive window anybody may fill; the contract can take the liquidity from the pools inside the fill | $0 to $30 a day | Read the open orders and simulate fills |
+| 5 | **Backruns on BSC** through 48Club's auction feed | The same as 1, where two builders make 96% of the blocks | $0 to $30 a day; needs about $2,300 of KOGE held | Only after 1 has shown results |
+
+Only bundles that put the user's transaction first, liquidations and fills. The same feeds are sold for copy trading and sniping: that is the machinery this repository left behind, and it stays out. Access rules change and some of these ask for a key or an application: check them before writing code. Ruled out for a small operator: solving for CoW Protocol (bond and KYC), resolving for 1inch Fusion (KYB), relaying for Across (inventory at risk). Worth adding as routes whichever way is chosen: Curve, Fluid and Aerodrome Slipstream on Ethereum.
